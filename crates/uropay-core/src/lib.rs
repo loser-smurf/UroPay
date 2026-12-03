@@ -13,6 +13,7 @@ pub mod config;
 pub mod error;
 pub mod money;
 pub mod op;
+pub mod plan;
 pub mod redact;
 pub mod secure_fs;
 pub mod token;
@@ -23,6 +24,10 @@ pub use config::{Config, Limits, Locale};
 pub use error::{Error, ErrorKind, Result};
 pub use money::{TokenAmount, UsdCents};
 pub use op::{Action, OperationId, SwapAction, TransferAction, MAX_SLIPPAGE_BPS};
+pub use plan::{
+    gas_limit, plan_transfer, ChainSnapshot, TransferPlan, ERC20_TRANSFER_GAS, ETH_TRANSFER_GAS,
+    TRANSFER_SELECTOR,
+};
 pub use redact::ExternalText;
 pub use token::Token;
 

@@ -11,7 +11,7 @@
 //! arrives (stage 4.6) it must go through the same plan + Touch ID path as the app, never
 //! through an extra CLI shortcut.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 /// UroPay command line.
 #[derive(Debug, Parser)]
@@ -37,6 +37,25 @@ pub enum Command {
     ///
     /// Reads the public address from the state file; the key is not touched.
     Balance,
+    /// Builds a transfer plan for review. Does not sign and does not send.
+    ///
+    /// Reads balances, nonce and EIP-1559 fees from Sepolia and refuses the plan if the
+    /// amount, the token balance or the ETH for gas do not add up.
+    Plan(PlanArgs),
+}
+
+/// Arguments of `uropay plan`.
+#[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Recipient address; a mixed-case address must have a valid EIP-55 checksum.
+    #[arg(long)]
+    pub to: String,
+    /// Amount in whole tokens, e.g. `10` or `1.5`.
+    #[arg(long)]
+    pub amount: String,
+    /// Token ticker: `USDC` (default) or `ETH`.
+    #[arg(long, default_value = "usdc")]
+    pub token: String,
 }
 
 #[cfg(test)]
@@ -60,6 +79,62 @@ mod tests {
 
         let balance = Cli::try_parse_from(["uropay", "balance"]).expect("balance");
         assert!(matches!(balance.command, Some(Command::Balance)));
+    }
+
+    #[test]
+    fn plan_takes_a_recipient_amount_and_token() {
+        let cli = Cli::try_parse_from([
+            "uropay",
+            "plan",
+            "--to",
+            "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+            "--amount",
+            "10",
+            "--token",
+            "eth",
+        ])
+        .expect("plan");
+
+        match cli.command {
+            Some(Command::Plan(args)) => {
+                assert_eq!(args.amount, "10");
+                assert_eq!(args.token, "eth");
+            }
+            other => panic!("expected a plan command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_defaults_to_usdc_and_requires_the_rest() {
+        let cli = Cli::try_parse_from([
+            "uropay",
+            "plan",
+            "--to",
+            "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+            "--amount",
+            "1.5",
+        ])
+        .expect("plan");
+
+        match cli.command {
+            Some(Command::Plan(args)) => assert_eq!(args.token, "usdc"),
+            other => panic!("expected a plan command, got {other:?}"),
+        }
+
+        for missing in [
+            vec!["uropay", "plan", "--amount", "10"],
+            vec![
+                "uropay",
+                "plan",
+                "--to",
+                "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(missing).is_err(),
+                "both sides are required"
+            );
+        }
     }
 
     #[test]

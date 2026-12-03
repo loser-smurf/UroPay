@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::redact::ExternalText;
+use crate::token::Token;
 
 /// Result alias for UroPay core operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -91,6 +92,10 @@ pub enum Error {
     /// The address is the zero address, which can never receive funds.
     #[error("recipient is the zero address")]
     ZeroRecipient,
+
+    /// The sender is the zero address: no key controls it.
+    #[error("sender is the zero address")]
+    ZeroSender,
 
     /// An operation identifier is not 32 hex digits.
     #[error("invalid operation id: expected 32 hex digits")]
@@ -162,6 +167,23 @@ pub enum Error {
     /// The amount is zero; every operation UroPay builds moves a positive amount.
     #[error("amount must be greater than zero")]
     ZeroAmount,
+
+    /// The sender's balance of the token is below the amount.
+    ///
+    /// Only the token is named, never the balance or the amount.
+    #[error("not enough {token} for this transfer")]
+    NotEnoughFunds {
+        /// Token whose balance is short.
+        token: Token,
+    },
+
+    /// The amount is affordable, but the fee is not: there is not enough ETH for gas.
+    #[error("not enough ETH to cover the network fee")]
+    NotEnoughForGas,
+
+    /// The EIP-1559 tip is above the fee ceiling, which no node would accept.
+    #[error("priority fee is above the maximum fee")]
+    FeeInconsistent,
 
     /// Integer arithmetic overflowed.
     ///
@@ -388,6 +410,7 @@ impl Error {
             | Self::InvalidAddress
             | Self::ZeroRecipient
             | Self::InvalidOperationId
+            | Self::ZeroSender
             | Self::InvalidPrivateKey
             | Self::AddressMismatch
             | Self::KeyAlreadyExists
@@ -397,6 +420,9 @@ impl Error {
             Self::InvalidAmount
             | Self::TooManyDecimals { .. }
             | Self::ZeroAmount
+            | Self::NotEnoughFunds { .. }
+            | Self::NotEnoughForGas
+            | Self::FeeInconsistent
             | Self::Overflow
             | Self::InsufficientAmount
             | Self::TokenMismatch
@@ -460,6 +486,32 @@ mod tests {
 
     use super::{Error, ErrorKind};
     use crate::redact::ExternalText;
+    use crate::token::Token;
+
+    #[test]
+    fn planning_errors_are_financial_and_name_no_amounts() {
+        let funds = Error::NotEnoughFunds { token: Token::Usdc }.to_string();
+        assert!(
+            funds.contains("USDC"),
+            "the token is useful to the user: {funds}"
+        );
+        assert!(
+            !funds.contains("10"),
+            "no amounts or balances in the message: {funds}"
+        );
+
+        for error in [Error::NotEnoughForGas, Error::FeeInconsistent] {
+            assert_eq!(error.kind(), ErrorKind::Financial);
+            assert_eq!(error.exit_code(), 2);
+            assert!(!error.is_retryable());
+        }
+    }
+
+    #[test]
+    fn a_zero_sender_is_a_security_stop() {
+        assert_eq!(Error::ZeroSender.kind(), ErrorKind::Security);
+        assert_eq!(Error::ZeroSender.exit_code(), 3);
+    }
 
     #[test]
     fn unsupported_network_message_names_both_chain_ids() {

@@ -21,10 +21,11 @@ use std::process::ExitCode;
 use clap::Parser;
 use uropay_chain::ChainClient;
 use uropay_core::config;
-use uropay_core::{Config, Error, Result};
+use uropay_core::plan::{plan_transfer, ChainSnapshot};
+use uropay_core::{Config, Error, Recipient, Result, Token, TokenAmount, TransferAction};
 use uropay_signer::StateFile;
 
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, PlanArgs};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -77,6 +78,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Some(Command::Check) => check(&config).await,
         Some(Command::Balance) => balance(&config).await,
+        Some(Command::Plan(args)) => plan(&config, args).await,
     }
 }
 
@@ -121,6 +123,52 @@ async fn balance(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Builds a transfer plan for the user to review. Nothing is signed or sent.
+///
+/// Reads the sender from the state file and the chain context from Sepolia; the key is
+/// not touched, so no Touch ID prompt appears. Signing is stage 4 and comes only after
+/// the plan is shown and confirmed.
+async fn plan(config: &Config, args: PlanArgs) -> Result<()> {
+    let token = Token::from_symbol(&args.token)?;
+    let recipient: Recipient = args.to.parse()?;
+    let amount = TokenAmount::parse(token, &args.amount)?;
+
+    let state = StateFile::default_path()?;
+    let sender = state.address()?;
+
+    let client = ChainClient::connect(rpc_url(config)?).await?;
+    let holdings = client.holdings(sender).await?;
+    let fees = client.fees().await?;
+
+    let balance = if token.is_native() {
+        holdings.eth
+    } else {
+        holdings.usdc
+    };
+
+    let snapshot = ChainSnapshot {
+        chain: client.chain(),
+        balance,
+        eth_balance: holdings.eth,
+        nonce: holdings.nonce,
+        max_fee_per_gas: fees.max_fee_per_gas,
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+    };
+
+    let action = TransferAction {
+        token,
+        to: recipient,
+        amount,
+    };
+    let plan = plan_transfer(action, sender, &snapshot)?;
+
+    println!("{plan}");
+    println!("Gas limit: {}", plan.gas_limit());
+    println!("Not signed and not sent: authorization and sending are stage 4.");
+
+    Ok(())
+}
+
 fn print_summary(config: &Config) {
     println!(
         "{} {} — bootstrap build.",
@@ -141,6 +189,9 @@ fn print_summary(config: &Config) {
             "not configured"
         }
     );
-    println!("Read-only: `uropay check` verifies the endpoint, `uropay balance` reads balances.");
+    println!(
+        "Read-only: `uropay check` verifies the endpoint, `uropay balance` reads balances, \
+         `uropay plan` builds a transfer plan for review."
+    );
     println!("Wallet, voice and transactions are not wired up yet.");
 }
