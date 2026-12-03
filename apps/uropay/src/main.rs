@@ -18,6 +18,7 @@ mod contacts;
 mod flow;
 mod intent;
 mod logging;
+mod voice;
 
 use std::process::ExitCode;
 
@@ -87,6 +88,7 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Send(args)) => send(&config, args).await,
         Some(Command::Intent(args)) => intent::run(&config, &args).await,
         Some(Command::Contacts(args)) => contacts::run(&config, &args),
+        Some(Command::Voice(args)) => voice::run(&config, &args).await,
         Some(Command::Swap(args)) => swap(&config, args).await,
     }
 }

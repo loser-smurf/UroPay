@@ -1,0 +1,27 @@
+[package]
+name = "voice-listener"
+description = "UroPay voice listener: one bounded command from the microphone, framed on stdout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "voice-listener"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+uropay-core.workspace = true
+uropay-voice.workspace = true
+cpal.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+uropay-voice.workspace = true
+serde_json.workspace = true

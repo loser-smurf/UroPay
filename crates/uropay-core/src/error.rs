@@ -377,6 +377,28 @@ pub enum Error {
         detail: ExternalText,
     },
 
+    // ------------------------------------------------------------------- voice
+    /// No speech started within the activation window.
+    ///
+    /// Nothing was recorded and nothing was sent: the user simply did not speak.
+    #[error("no speech within the start timeout; nothing was recorded")]
+    VoiceNoSpeech,
+
+    /// The recording was cancelled before it finished.
+    #[error("the recording was cancelled; nothing was sent")]
+    VoiceCancelled,
+
+    /// The voice listener process could not be started or answered nonsense.
+    #[error("the voice listener is unavailable: {reason}")]
+    VoiceUnavailable {
+        /// What exactly went wrong, as a fixed phrase.
+        reason: &'static str,
+    },
+
+    /// The requested microphone does not exist.
+    #[error("no microphone with that name is connected")]
+    VoiceDeviceNotFound,
+
     // ------------------------------------------------------------------ intent
     /// The model's answer is not a supported, unambiguous intent.
     ///
@@ -612,6 +634,7 @@ impl Error {
             | Self::AuthCancelled
             | Self::ConfirmationRequired
             | Self::IntentInvalid { .. }
+            | Self::VoiceCancelled
             | Self::ContactNotFound
             | Self::ContactAmbiguous { .. }
             | Self::AudioTooLarge { .. }
@@ -631,6 +654,7 @@ impl Error {
             | Self::LimitExceededDaily
             | Self::BalanceChanged
             | Self::ValueBelowCent
+            | Self::VoiceNoSpeech
             | Self::ReceiptReverted
             | Self::PoolNotFound { .. }
             | Self::ZeroMinimumOut
@@ -669,6 +693,8 @@ impl Error {
             | Self::ConfigWrite { .. }
             | Self::ConfigPermissions { .. }
             | Self::GeminiNotConfigured
+            | Self::VoiceUnavailable { .. }
+            | Self::VoiceDeviceNotFound
             | Self::ContactsRead { .. }
             | Self::ContactsParse { .. }
             | Self::ContactsWrite { .. }

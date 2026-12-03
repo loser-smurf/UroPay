@@ -163,14 +163,25 @@ async fn usd_value(network: &ChainClient, token: Token, amount: TokenAmount) -> 
 /// Any validation, resolution, RPC or Gemini error. Nothing here can sign or send, so every
 /// error leaves the wallet untouched.
 pub async fn run(config: &Config, args: &IntentArgs) -> Result<()> {
+    let intent = understand(args, &config::default_data_dir()?).await?;
+    run_intent(config, args, intent).await
+}
+
+/// Builds and prints the checked plan for an already validated intent.
+///
+/// This is the only place a model-derived intent reaches the planner; the voice command
+/// calls it with the same strict [`Intent`] type, never with raw text.
+///
+/// # Errors
+///
+/// Any resolution, RPC or planning error. Nothing here can sign or send.
+pub async fn run_intent(config: &Config, args: &IntentArgs, intent: Intent) -> Result<()> {
     let data_dir = config::default_data_dir()?;
     let book_path = args
         .contacts
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir.join("contacts.json"));
-
-    let intent = understand(args, &data_dir).await?;
 
     let sender = StateFile::default_path()?.address()?;
     let network = ChainClient::connect(rpc_url(config)?).await?;

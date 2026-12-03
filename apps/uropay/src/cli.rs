@@ -52,6 +52,11 @@ pub enum Command {
     Intent(IntentArgs),
     /// Manages the local address book (`contacts.json`).
     Contacts(ContactsArgs),
+    /// Records one spoken command and turns it into a checked plan.
+    ///
+    /// Spawns `voice-listener`, sends `start`, receives bounded audio and validates it.
+    /// Does not sign and does not send.
+    Voice(VoiceArgs),
 }
 
 /// Arguments of `uropay send`.
@@ -114,6 +119,26 @@ pub struct ContactsArgs {
     /// Print every entry.
     #[arg(long)]
     pub list: bool,
+}
+
+/// Arguments of `uropay voice`.
+#[derive(Debug, Args)]
+pub struct VoiceArgs {
+    /// List input devices and exit.
+    #[arg(long)]
+    pub list_devices: bool,
+    /// Input device name (case-insensitive substring); default is the system microphone.
+    #[arg(long)]
+    pub device: Option<String>,
+    /// Gemini model name.
+    #[arg(long, default_value = uropay_intent::DEFAULT_MODEL)]
+    pub model: String,
+    /// Record and report the clip length, without Gemini and without a plan.
+    #[arg(long)]
+    pub record_only: bool,
+    /// Address book to use instead of the default next to the config.
+    #[arg(long)]
+    pub contacts: Option<String>,
 }
 
 /// Arguments of `uropay quote`.
