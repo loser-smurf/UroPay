@@ -37,3 +37,4 @@
 | `0007-key-crate.md` | Ключ и вывод адреса: `k256` со своим `WalletKey`, а не `alloy-signer-local` |
 | `0008-policy-and-limits.md` | Policy Engine, резервы, оценка USD по QuoterV2, UTC-сутки, детерминированный ID |
 | `0009-intent-engine.md` | Intent Engine: недоверенный JSON, только аудио в Gemini, локальные контакты, ENS и перепроверка перед подписью |
+| `0010-voice-engine.md` | Voice Engine: отдельный процесс без ключа, границы 3 с/0,8 с/15 с, целочисленный VAD, фрейминг `URP1` |

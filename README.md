@@ -14,7 +14,7 @@ Touch ID → подпись локальным кошельком → транз
 
 | Готово | В работе | Не начато |
 |---|---|---|
-| Фундамент (типы, конфиг, ошибки, логирование, документация); импорт ключа в Keychain; публичный адрес и сверка; изоляция `signer`; `zeroize`; RPC-клиент Sepolia с проверкой chain ID, балансами, nonce и EIP-1559; планирование переводов USDC/ETH; котировки ETH/USDC через QuoterV2, план свапа SwapRouter02 и симуляция; Policy Engine, лимиты и резервы, журнал, EIP-1559-подпись, отправка и receipt; строгий Intent Engine, локальная адресная книга, ENS | Живой прогон Touch ID и реальных транзакций (4.4/4.11) | Голос, UI |
+| Фундамент (типы, конфиг, ошибки, логирование, документация); импорт ключа в Keychain; публичный адрес и сверка; изоляция `signer`; `zeroize`; RPC-клиент Sepolia с проверкой chain ID, балансами, nonce и EIP-1559; планирование переводов USDC/ETH; котировки ETH/USDC через QuoterV2, план свапа SwapRouter02 и симуляция; Policy Engine, лимиты и резервы, журнал, EIP-1559-подпись, отправка и receipt; строгий Intent Engine, локальная адресная книга, ENS | Живой прогон Touch ID и реальных транзакций (4.4/4.11); живая запись с микрофона и Gemini (6.8); UI | Vosk wake word (6.6, P1) |
 
 Бинарник читает конфигурацию, умеет read-only команды (`check`, `balance`, `plan`, `quote`)
 и проводит реальные переводы и свапы через `send`/`swap` — только после карточки с
@@ -48,11 +48,13 @@ cargo run -q -- swap --amount 0.01                 # ETH → USDC: карточ�
 cargo run -q -- contacts --add Мария --address 0x…   # локальная адресная книга
 cargo run -q -- contacts --list
 cargo run -q -- intent --response answer.json        # офлайн: валидация ответа модели → план
-cargo run -q -- intent --audio command.wav           # Gemini видит только аудио одной команды
+cargo run -q -- voice --list-devices                 # микрофоны (без записи)
+cargo run -q -- voice --record-only                  # одна команда с микрофона, без Gemini
+cargo run -q -- voice                                # команда → Gemini → проверенный план
 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace       # 268 тестов, без сети и без Keychain
+cargo test --workspace       # 283 теста, без сети, без Keychain и без микрофона
 cargo test -p uropay-signer --test keychain_live -- --ignored   # явно: реальный Keychain + Touch ID
 ```
 
@@ -148,6 +150,33 @@ uropay intent --response answer.json         # без сети и без клю�
 
 Ключ Gemini: item `com.uropay.gemini` / `api-key` в Keychain, в аргументах, env, файлах и
 логах его нет. Без аудио и без сохранённого ответа команда отказывает, а не догадывается.
+
+## Голос
+
+`uropay voice` спавнит отдельный процесс `voice-listener` (этап 6.4): микрофон — самый
+недоверенный вход, поэтому он живёт без ключа, без Keychain, без signer и без RPC. Если
+listener скомпрометирован, он может произвести аудио; подписать он не может.
+
+- Активация явная: приложение пишет `start` в stdin listener'а. Без `start` записи нет.
+- Границы одной команды: 3 с до начала речи (`timeout`, аудио нет), 0,8 с тишины после
+  речи (`silence`), жёсткий предел 15 с (`truncated`, аудио сохраняется обрезанным).
+  Отмена (`cancel`) выбрасывает сэмплы и ничего не отправляет.
+- Канал: stdin — `start`/`cancel`/`quit`, stdout — только кадры `URP1` (JSON-события и
+  `i16`-аудио с явной длиной), stderr — логи. Текст в stdout не пишется.
+- Аудио не сохраняется на диск: приложение собирает WAV в памяти, отправляет его в Gemini
+  и сразу валидирует ответ тем же строгим разбором, что и `uropay intent`.
+
+```bash
+uropay voice --list-devices     # имена микрофонов
+uropay voice --record-only      # проверить запись без Gemini и без плана
+uropay voice                    # одна команда → проверенный план, без подписи
+```
+
+Разрешение macOS на микрофон выдаётся системе один раз (TCC, `NSMicrophoneUsageDescription`
+в `Info.plist` бандла). Для `cargo run` промпт относится к терминалу; для собранного
+приложения — к нему самому. Отказ в доступе — `VoiceUnavailable` и понятное сообщение.
+Vosk для wake word «Уро»/«Юро»/«Uro» — P1, не подключён: ложных активаций без wake word
+нет по построению, потому что запись начинается только по `start`.
 
 ## Коды выхода
 
