@@ -13,6 +13,7 @@ members = [
 ]
 # Compile-only probes: их не собирает общий прогон и не тянет CI
 # (spikes/keychain-api — отдельный workspace, см. README рядом с ним).
+default-members = ["apps/uropay"]
 exclude = ["spikes/*"]
 
 [workspace.package]

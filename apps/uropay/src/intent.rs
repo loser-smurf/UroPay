@@ -117,7 +117,7 @@ async fn understand(args: &IntentArgs, data_dir: &Path) -> Result<Intent> {
 }
 
 /// Resolves the recipient locally. A name is never turned into a guessed address.
-async fn resolve_recipient(
+pub(crate) async fn resolve_recipient(
     network: &ChainClient,
     book_path: &Path,
     recipient: &RecipientRef,

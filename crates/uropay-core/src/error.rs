@@ -604,6 +604,13 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// A settings value is not one of the accepted options.
+    #[error("invalid setting: {reason}")]
+    SettingInvalid {
+        /// What exactly is wrong, as a fixed phrase.
+        reason: &'static str,
+    },
+
     /// The target platform has no private-file permissions to enforce.
     #[error("this platform does not support restricting configuration file permissions")]
     UnsupportedPlatform,
@@ -692,6 +699,7 @@ impl Error {
             | Self::ConfigEncode { .. }
             | Self::ConfigWrite { .. }
             | Self::ConfigPermissions { .. }
+            | Self::SettingInvalid { .. }
             | Self::GeminiNotConfigured
             | Self::VoiceUnavailable { .. }
             | Self::VoiceDeviceNotFound

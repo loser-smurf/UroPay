@@ -13,11 +13,13 @@
 //! [`uropay_core::Error::exit_code`]) so a demo script or a menu-bar supervisor can
 //! tell a security stop from a network hiccup without parsing text.
 
+mod app;
 mod cli;
 mod contacts;
 mod flow;
 mod intent;
 mod logging;
+mod settings;
 mod voice;
 
 use std::process::ExitCode;
@@ -89,6 +91,8 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Intent(args)) => intent::run(&config, &args).await,
         Some(Command::Contacts(args)) => contacts::run(&config, &args),
         Some(Command::Voice(args)) => voice::run(&config, &args).await,
+        Some(Command::App(args)) => app::run(&config, &args).await,
+        Some(Command::Settings(args)) => settings::run(&config, &args),
         Some(Command::Swap(args)) => swap(&config, args).await,
     }
 }

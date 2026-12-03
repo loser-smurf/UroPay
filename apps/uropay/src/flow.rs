@@ -346,7 +346,9 @@ pub async fn send_transfer(
     let policy = Policy::new(config.limits);
     policy.evaluate(&transfer_facts(&plan, &holdings, usd), limits.load(now)?)?;
 
-    present_and_confirm(&transfer_card(&plan, usd))?;
+    let mut card = transfer_card(&plan, usd);
+    card.push("Checks:    policy passed (network, limits, balances, gas)".to_owned());
+    present_and_confirm(&card)?;
 
     let _lock = WalletLock::acquire(&data_dir)?;
 
@@ -551,7 +553,9 @@ pub async fn send_swap(config: &Config, amount: &str, from: &str, to: &str) -> R
     policy.evaluate(&swap_facts(&plan, &holdings, usd), limits.load(now)?)?;
 
     let simulation = simulate(&network, &plan).await?;
-    present_and_confirm(&swap_card(&plan, &quote, usd, &simulation))?;
+    let mut card = swap_card(&plan, &quote, usd, &simulation);
+    card.push("Checks:    policy passed (network, limits, balances, gas)".to_owned());
+    present_and_confirm(&card)?;
 
     let _lock = WalletLock::acquire(&data_dir)?;
 

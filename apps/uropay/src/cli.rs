@@ -57,6 +57,10 @@ pub enum Command {
     /// Spawns `voice-listener`, sends `start`, receives bounded audio and validates it.
     /// Does not sign and does not send.
     Voice(VoiceArgs),
+    /// The operation shell: listens, shows the card, confirms with Touch ID, sends.
+    App(AppArgs),
+    /// Shows and updates the wallet, Gemini and limits settings.
+    Settings(SettingsArgs),
 }
 
 /// Arguments of `uropay send`.
@@ -139,6 +143,43 @@ pub struct VoiceArgs {
     /// Address book to use instead of the default next to the config.
     #[arg(long)]
     pub contacts: Option<String>,
+}
+
+/// Arguments of `uropay app`.
+#[derive(Debug, Args)]
+pub struct AppArgs {
+    /// Gemini model name.
+    #[arg(long, default_value = uropay_intent::DEFAULT_MODEL)]
+    pub model: String,
+    /// Input device name (case-insensitive substring); default is the system microphone.
+    #[arg(long)]
+    pub device: Option<String>,
+    /// Address book to use instead of the default next to the config.
+    #[arg(long)]
+    pub contacts: Option<String>,
+}
+
+/// Arguments of `uropay settings`.
+#[derive(Debug, Args)]
+pub struct SettingsArgs {
+    /// Set the RPC endpoint (https only; a keyed URL stays here, not in the shell history).
+    #[arg(long)]
+    pub rpc_url: Option<String>,
+    /// Remove the stored RPC endpoint.
+    #[arg(long, conflicts_with = "rpc_url")]
+    pub clear_rpc: bool,
+    /// Set the tolerated swap slippage in basis points (1..=500).
+    #[arg(long)]
+    pub slippage_bps: Option<u16>,
+    /// Set the per-payment limit in whole US cents.
+    #[arg(long)]
+    pub per_payment_cents: Option<u64>,
+    /// Set the daily limit in whole US cents.
+    #[arg(long)]
+    pub daily_cents: Option<u64>,
+    /// Set the interface language: `en` or `ru`.
+    #[arg(long)]
+    pub locale: Option<String>,
 }
 
 /// Arguments of `uropay quote`.

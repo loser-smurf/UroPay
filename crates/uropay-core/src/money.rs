@@ -203,22 +203,33 @@ impl TokenAmount {
     }
 }
 
-impl fmt::Display for TokenAmount {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl TokenAmount {
+    /// The amount as a plain decimal string, without the token symbol.
+    ///
+    /// This is the inverse of [`TokenAmount::parse`] and is what the interactive shell uses
+    /// to pass a model-derived intent back into the typed planners, which take user input.
+    #[must_use]
+    pub fn to_decimal_string(&self) -> String {
         let decimals = self.token.decimals();
         let scale = ten_pow(decimals);
         let whole = self.base_units / scale;
         let frac = self.base_units % scale;
 
         if frac.is_zero() {
-            write!(f, "{whole} {}", self.token)
-        } else {
-            let mut frac_text = format!("{frac:0>width$}", width = usize::from(decimals));
-            while frac_text.ends_with('0') {
-                frac_text.pop();
-            }
-            write!(f, "{whole}.{frac_text} {}", self.token)
+            return format!("{whole}");
         }
+
+        let mut frac_text = format!("{frac:0>width$}", width = usize::from(decimals));
+        while frac_text.ends_with('0') {
+            frac_text.pop();
+        }
+        format!("{whole}.{frac_text}")
+    }
+}
+
+impl fmt::Display for TokenAmount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.to_decimal_string(), self.token)
     }
 }
 
@@ -402,6 +413,25 @@ mod tests {
                 .to_be_bytes::<32>();
             assert_eq!(word.len(), 32, "one ABI word is 32 bytes");
             assert_eq!(U256::from_be_bytes(word), raw);
+        }
+    }
+
+    #[test]
+    fn decimal_string_round_trips_without_the_symbol() {
+        for (token, text) in [
+            (Token::Usdc, "10"),
+            (Token::Usdc, "1.5"),
+            (Token::Usdc, "0.000001"),
+            (Token::Eth, "0.05"),
+            (Token::Eth, "1"),
+        ] {
+            let amount = TokenAmount::parse(token, text).expect("parse");
+            assert_eq!(amount.to_decimal_string(), text);
+            assert_eq!(
+                TokenAmount::parse(token, &amount.to_decimal_string()).expect("re-parse"),
+                amount
+            );
+            assert!(!amount.to_decimal_string().contains(' '));
         }
     }
 }

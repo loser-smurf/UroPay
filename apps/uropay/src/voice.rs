@@ -10,16 +10,17 @@
 //! 5. otherwise the WAV is built in memory, sent to Gemini, validated by
 //!    `uropay_intent::Intent::from_model_json` and planned by the usual planner.
 //!
-//! No audio file is written and no transcript is kept. The listener process has no access
-//! to the wallet key: it does not depend on `uropay-signer` and cannot read the Keychain.
+//! Ctrl-C during a recording sends `cancel` to the listener: the process stays alive until
+//! it answers `done`, and no audio is produced. No audio file is written and no transcript
+//! is kept. The listener has no access to the wallet key.
 
 use std::io::{BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use uropay_core::config;
 use uropay_core::{Config, Error, Result};
 use uropay_intent::MAX_AUDIO_BYTES;
 use uropay_signer::macos::MacKeychain;
@@ -38,6 +39,38 @@ struct Recording {
     samples: Vec<i16>,
 }
 
+/// The stdin handle of the currently recording listener, for the Ctrl-C handler.
+static CANCEL_HANDLE: OnceLock<Mutex<Option<Arc<Mutex<ChildStdin>>>>> = OnceLock::new();
+
+fn cancel_handle() -> &'static Mutex<Option<Arc<Mutex<ChildStdin>>>> {
+    CANCEL_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+/// Ctrl-C cancels the recording instead of killing the process mid-frame. The listener
+/// still answers `done`, so the app exits with a clean `VoiceCancelled`.
+fn install_cancel_handler() -> Result<()> {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    if *INSTALLED.get_or_init(|| {
+        ctrlc::set_handler(|| {
+            if let Ok(handle) = cancel_handle().lock() {
+                if let Some(stdin) = handle.as_ref() {
+                    if let Ok(mut stdin) = stdin.lock() {
+                        let _ = writeln!(stdin, "cancel");
+                        let _ = stdin.flush();
+                    }
+                }
+            }
+        })
+        .is_ok()
+    }) {
+        Ok(())
+    } else {
+        Err(Error::VoiceUnavailable {
+            reason: "cannot install the cancel handler",
+        })
+    }
+}
+
 /// Locates the listener binary next to this executable, then in the build tree, then PATH.
 fn listener_command() -> Command {
     if let Ok(current) = std::env::current_exe() {
@@ -51,7 +84,7 @@ fn listener_command() -> Command {
 
 struct Listener {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
 }
 
@@ -80,14 +113,17 @@ impl Listener {
         })?;
         Ok(Self {
             child,
-            stdin,
+            stdin: Arc::new(Mutex::new(stdin)),
             stdout: BufReader::new(stdout),
         })
     }
 
-    fn send(&mut self, control: &str) -> Result<()> {
-        writeln!(self.stdin, "{control}")
-            .and_then(|()| self.stdin.flush())
+    fn send(&self, control: &str) -> Result<()> {
+        let mut stdin = self.stdin.lock().map_err(|_| Error::VoiceUnavailable {
+            reason: "the listener stdin lock is poisoned",
+        })?;
+        writeln!(stdin, "{control}")
+            .and_then(|()| stdin.flush())
             .map_err(|_| Error::VoiceUnavailable {
                 reason: "cannot send control to the voice listener",
             })
@@ -112,7 +148,7 @@ impl Listener {
             let event_value = self.next()?;
             match event_value.get("event").and_then(Value::as_str) {
                 Some(name) if name == wanted => return Ok(event_value),
-                Some("error") => {
+                Some(event::ERROR) => {
                     return Err(Error::VoiceUnavailable {
                         reason: "the voice listener reported an error",
                     })
@@ -149,7 +185,7 @@ impl Listener {
                         });
                     }
                     expected_seq += 1;
-                    if samples.len() * 2 > MAX_AUDIO_BYTES {
+                    if (samples.len() + chunk.len()) * 2 > MAX_AUDIO_BYTES {
                         return Err(Error::AudioTooLarge {
                             max_bytes: MAX_AUDIO_BYTES,
                         });
@@ -210,13 +246,70 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = writeln!(self.stdin, "quit");
-        let _ = self.stdin.flush();
+        if let Ok(mut handle) = cancel_handle().lock() {
+            *handle = None;
+        }
+        let _ = self.send("quit");
         let _ = self.child.wait();
     }
 }
 
-/// Runs `uropay voice`.
+/// Records exactly one command, or explains why there is none.
+fn record_command(args: &VoiceArgs) -> Result<Recording> {
+    install_cancel_handler()?;
+    let mut listener = Listener::spawn(args)?;
+    listener.await_event(event::ARMED)?;
+    if let Ok(mut handle) = cancel_handle().lock() {
+        *handle = Some(Arc::clone(&listener.stdin));
+    }
+    listener.record()
+}
+
+/// Reports the length of one command without Gemini and without a plan.
+fn record_only(args: &VoiceArgs) -> Result<()> {
+    let recording = record_command(args)?;
+    let ms = u64::try_from(recording.samples.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(1_000)
+        / u64::from(recording.sample_rate.max(1));
+    println!(
+        "Recorded {} ms at {} Hz{}.",
+        ms,
+        recording.sample_rate,
+        if recording.truncated {
+            " (truncated at the duration limit)"
+        } else {
+            ""
+        }
+    );
+    println!("Record only: the audio was not sent anywhere and not saved.");
+    Ok(())
+}
+
+/// Records and understands one command. The only activation is the explicit `start`.
+///
+/// # Errors
+///
+/// [`Error::VoiceNoSpeech`] / [`Error::VoiceCancelled`] when there is no command,
+/// [`Error::VoiceUnavailable`] when the listener cannot run, plus Gemini and strict-intent
+/// errors. Never signs or sends.
+pub async fn capture_intent(model: &str, device: Option<&str>) -> Result<uropay_intent::Intent> {
+    let args = VoiceArgs {
+        list_devices: false,
+        device: device.map(ToOwned::to_owned),
+        model: model.to_owned(),
+        record_only: false,
+        contacts: None,
+    };
+    let recording = record_command(&args)?;
+
+    let wav = Zeroizing::new(wav_16k_mono(&recording.samples, recording.sample_rate));
+    let key = MacKeychain::new().load(Item::GEMINI_KEY)?;
+    let client = uropay_intent::Client::new(key, model)?;
+    client.understand(&wav, "audio/wav").await
+}
+
+/// Runs `uropay voice` (plan only; `--record-only`; `--list-devices`).
 ///
 /// # Errors
 ///
@@ -224,9 +317,8 @@ impl Drop for Listener {
 /// [`Error::VoiceUnavailable`] when the listener cannot run, plus the usual Gemini, intent
 /// and planning errors. Nothing here can sign or send.
 pub async fn run(config: &Config, args: &VoiceArgs) -> Result<()> {
-    let mut listener = Listener::spawn(args)?;
-
     if args.list_devices {
+        let mut listener = Listener::spawn(args)?;
         let value = listener.await_event(event::DEVICES)?;
         let names = value
             .get("names")
@@ -241,43 +333,18 @@ pub async fn run(config: &Config, args: &VoiceArgs) -> Result<()> {
         return Ok(());
     }
 
-    listener.await_event(event::ARMED)?;
-    let recording = listener.record()?;
-    drop(listener);
-
     if args.record_only {
-        let ms = u64::try_from(recording.samples.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(1_000)
-            / u64::from(recording.sample_rate.max(1));
-        println!(
-            "Recorded {} ms at {} Hz{}.",
-            ms,
-            recording.sample_rate,
-            if recording.truncated {
-                " (truncated at the duration limit)"
-            } else {
-                ""
-            }
-        );
-        println!("Record only: the audio was not sent anywhere and not saved.");
-        return Ok(());
+        return record_only(args);
     }
 
-    let wav = Zeroizing::new(wav_16k_mono(&recording.samples, recording.sample_rate));
-    let key = MacKeychain::new().load(Item::GEMINI_KEY)?;
-    let client = uropay_intent::Client::new(key, &args.model)?;
-    let intent = client.understand(&wav, "audio/wav").await?;
-
+    let intent = capture_intent(&args.model, args.device.as_deref()).await?;
     let intent_args = IntentArgs {
         audio: None,
         response: None,
         model: args.model.clone(),
         contacts: args.contacts.clone(),
     };
-    intent::run_intent(config, &intent_args, intent).await?;
-    let _ = config::default_data_dir()?;
-    Ok(())
+    intent::run_intent(config, &intent_args, intent).await
 }
 
 #[cfg(test)]
@@ -295,5 +362,6 @@ mod tests {
         let source = include_str!("voice.rs");
         assert!(source.contains("Command::new"));
         assert!(source.contains("\"start\""));
+        assert!(source.contains("\"cancel\""));
     }
 }
