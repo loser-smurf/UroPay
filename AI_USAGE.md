@@ -92,13 +92,14 @@ AI применяется в двух ролях. Границы ролей не
 ## 5. Учёт использования
 
 Одна строка — один **завершённый этап**. Строка добавляется после закрытия этапа по
-критерию готовности в `ROADMAP.md`. Строка этапа 2 добавлена после закрытия всех пунктов
-2.1–2.9; следующая появится после закрытия этапа 3.
+критерию готовности в `ROADMAP.md`. Строки этапов 2 и 3 добавлены после закрытия всех
+пунктов 2.1–2.9 и 3.1–3.11; следующая появится после закрытия этапа 4.
 
 | Дата | Этап | Роль AI | Что сделано | Файлы/компоненты | Модель | Проверено |
 |---|---|---|---|---|---|---|
 | 2026-12-03 | 1 | код, тесты, документация | Этап 1 выполнен: workspace, общие типы, конфиг, ошибки и логирование, документация, границы MVP и модель угроз | `crates/uropay-core/src/**`, `apps/uropay/src/**`, `docs/**`, `README.md`, `Cargo.toml` | не зафиксирована | fmt, clippy, `cargo test` — 74 на момент закрытия этапа |
 | 2026-12-03 | 2 | код, тесты, документация | Этап 2 выполнен: RPC-клиент Sepolia (chain ID, балансы ETH/USDC, nonce, EIP-1559), хранение ключа в Keychain за трейтом `KeychainStore`, публичный адрес и сверка, изоляция `signer`, `zeroize`, read-only CLI `check`/`balance`, совместимость `TokenAmount` с Alloy | `crates/uropay-chain/**`, `crates/uropay-signer/**`, `crates/uropay-core/src/{config,error,money}.rs`, `apps/uropay/src/**`, `docs/**`, `README.md` | не зафиксирована | fmt, clippy, `cargo test` — 139 (+1 `#[ignore]`) на момент закрытия; живые `check`/`balance` на публичном RPC Sepolia; mainnet отклонён с exit 3 |
+| 2026-12-03 | 3 | код, тесты, документация | Этап 3 выполнен: планирование переводов USDC и ETH, проверки адреса, токена, decimals, баланса и газа; проверенная ликвидность WETH/USDC в Sepolia (3 fee tier); QuoterV2, `amountOutMinimum` 1%, calldata SwapRouter02 с точным approve и deadline 5 минут, ETH/WETH через `msg.value` и `unwrapWETH9`, симуляция `eth_call`/`eth_estimateGas` с честным `ApproveRequired`, неизменяемый план с ID и сроком, read-only CLI `plan`/`quote` | `crates/uropay-core/src/{error,lib,money,plan}.rs`, `crates/uropay-uniswap/**`, `crates/uropay-chain/src/client.rs`, `apps/uropay/src/**`, `docs/**`, `README.md` | не зафиксирована | fmt, clippy, `cargo test` — 183 (+6 `#[ignore]`) на момент закрытия; живые котировки всех fee tier, план и симуляция ETH→USDC (gas 287 425), USDC→ETH без allowance → `ApproveRequired`; `uropay plan`/`uropay quote` на публичном RPC Sepolia |
 
 ## 6. Промпты и артефакты
 

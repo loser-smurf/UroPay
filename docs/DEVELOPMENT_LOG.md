@@ -592,3 +592,104 @@
   и это требует отдельного решения разработчика.
 
 **Коммит:** см. следующий коммит в `git log`.
+
+---
+
+## 2026-12-03 — Этап 3.4–3.11. Uniswap v3: котировка, план свапа, симуляция
+
+**3.4. Ликвидность проверена первой**
+
+Прямой пул WETH/USDC в Sepolia (WETH9 `0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14`,
+USDC `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`, factory
+`0x0227628f3F023bb0B980b67D528571c95c6DaC1c`) через `getPool` + `liquidity()` + QuoterV2
+(`eth_call`, публичный узел, 1 ETH → USDC):
+
+| fee tier | pool | liquidity() | 1 ETH → USDC |
+|---|---|---|---|
+| 500 | `0x3289680dD4d6C10bb11b899729cda5eEF58AEfF1` | `0x3ebc2bb7bd7aa3` | 46 548.551 761 USDC |
+| 3000 | `0x6Ce0896eAE6D4BD668fDe41BB784548fb8F59b50` | `0x1f4147941b3d1e` | 46 022.538 468 USDC |
+| 10000 | `0x6418EEC70f50913ff0d756B48d32Ce7C02b47C47` | `0x615de8dfd06e18` | 46 801.453 655 USDC |
+
+Ликвидность есть во всех трёх, лучшая котировка и наибольшая ликвидность — у 1% пула,
+он и выбран по умолчанию (`FEE_TIER = 10_000`). Пара не менялась.
+
+**Сделано**
+
+- Новый крейт `crates/uropay-uniswap` (в структуре `AGENTS.md` он уже был предусмотрен).
+  Зависимости: `uropay-core`, `uropay-chain`; `signer` не импортирует.
+- **3.5 QuoterV2:** `quote_exact_input_single(client, token_in, token_out, amount, fee)`
+  проверяет пару, токен суммы, ненулевой вход и допустимый fee tier, находит пул через
+  фабрику (`PoolNotFound` на нулевой адрес) и декодирует четыре слова ответа
+  (`amountOut`, `sqrtPriceX96After`, `initializedTicksCrossed`, `gasEstimate`).
+  ETH котируется как WETH9; поддержаны все три tier, по умолчанию 1%.
+- **3.6 Exact input и `amountOutMinimum`:** `min_amount_out(quote, bps)` округляет вниз;
+  `0` bps → `SlippageZero`, выше 5% → `SlippageTooHigh`, нулевой пол → `ZeroMinimumOut`.
+- **3.7 Calldata SwapRouter02 и approve:** `exactInputSingle` в форме SwapRouter02
+  (без поля deadline) заворачивается в `multicall(uint256,bytes[])` — deadline 5 минут
+  проверяется роутером; селекторы выводятся из подписей тестами. Approve точный, ровно на
+  `amountIn` (`approve(address,uint256)`), не бесконечный.
+- **3.8 ETH/WETH:** нативный вход уходит как `msg.value` (роутер сам оборачивает в WETH),
+  нативный выход добавляется вторым внутренним вызовом `unwrapWETH9` в том же multicall.
+  `refundETH` не прикрепляется: value равен сумме входа, возвращать нечего.
+- **3.9 Симуляция:** `simulate` сначала читает `allowance`; если её меньше суммы —
+  `Simulation::ApproveRequired` и **swap не симулируется** (частичная проверка не выдаётся
+  за успешную). Иначе `eth_call` с `from`/`value`/calldata и `eth_estimateGas`; revert
+  всплывает как `RpcRejected` со скраббингом. `gas_limit` даёт консервативный потолок,
+  когда без approve оценка невозможна.
+- **3.10 Неизменяемый план:** `SwapPlan` с приватными полями и только геттерами: ID,
+  сеть, отправитель, получатель, токены, суммы, роутер, пул, nonce, gas limit,
+  EIP-1559 параметры, потолок комиссии, calldata, `msg.value`, approve, deadline и
+  `expires_at`, лимиты (`Limits`) запинены для карточки. ID — `keccak256` существенных
+  параметров и nonce; срок жизни ≤ 300 секунд.
+- **3.11 Тесты:** 25 unit-тестов в крейте (селекторы, кодирование слов и динамического
+  массива, декодирование реального ответа QuoterV2, `min_amount_out`, проверки плана,
+  стабильность ID) и 3 сетевых теста `#[ignore]` — котировки всех tier, план + симуляция
+  ETH→USDC, USDC→ETH без allowance → `ApproveRequired`.
+- **CLI:** `uropay quote --amount <x> [--from eth|usdc] [--to usdc|eth]` — read-only.
+
+**Решения**
+
+- ИИ: котировки и calldata — в отдельном крейте, а не в `chain`: `chain` остаётся
+  транспортом, Uniswap — ABI и математика. Направление зависимостей: `uniswap → chain → core`,
+  `signer` в стороне.
+- ИИ: deadline через `multicall`, потому что в SwapRouter02 у `exactInputSingle` нет поля
+  deadline; это проверено формой ABI, а не предположением.
+- ИИ: `amountOutMinimum` округляется вниз, чтобы гарантия была не хуже обещанной.
+- Человек: пара ETH/USDC и 1% tier приняты по факту ликвидности; отправка — этап 4.
+
+**Проверки**
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok, 0 предупреждений |
+| `cargo test --workspace` | 183 passed, 6 ignored (app 8 + chain 10 + core 98 + signer 39 + isolation 3 + uniswap 25) |
+| `cargo test -p uropay-uniswap --test sepolia_swap -- --ignored` | 3 passed: котировки tier 500/3000/10000; ETH→USDC план+симуляция, gas 287 425; USDC→ETH → `ApproveRequired` (allowance 0, required 1 USDC) |
+| `cargo test -p uropay-chain --test uniswap_probe -- --ignored` | 1 passed: пулы и котировки из таблицы 3.4 |
+| `uropay quote --amount 1` | `Quote: 1 ETH → 46813.693527 USDC (fee tier 10000, pool 0x6418…)`, пол 46345.556591 USDC, exit 0 |
+| `uropay quote --amount 10 --from usdc --to eth` | `10 USDC → 0.000209259036616459 ETH`, пол 0.000207166446250294 ETH, exit 0 |
+| `uropay quote --from eth --to eth` | `swap needs two different tokens`, exit 2 |
+
+**Найдено**
+
+- `keccak256("quoteExactInputSingle(...)")` = `0xc6a5026a`, совпал с селектором из прогона
+  3.4; `exactInputSingle` SwapRouter02 = `0x04e45aaf`, `multicall(uint256,bytes[])` =
+  `0x5ae401dc`. Тесты фиксируют все четыре байта.
+- Кодирование динамического массива `bytes[]`: смещения элементов считаются от начала
+  данных массива (после слова длины), а не от начала calldata. Первая версия считала от
+  нуля — поймано тестом на длину элемента.
+- Decimal-значение котировки из прогона (46 813 693 527) сначала было записано в тест с
+  ошибкой в трёх разрядах; исправлено сверкой с hex `0x0ae6504657`.
+- `uropay quote` на паре «тот же токен» вернул `financial`, exit 2 — проверка пары
+  срабатывает до сети.
+
+**Не проверялось**
+
+- Реальная отправка и approve не выполнялись: подпись — этап 4. Симуляция и котировки —
+  только `eth_call`.
+- `unwrapWETH9` на живом пуле не исполнялся (нужна реальная транзакция); проверена только
+  форма calldata и наличие вызова в multicall.
+- Комиссии и котировки зависят от состояния пула и узла на момент вызова; числа в таблице —
+  факт конкретного прогона, не константы.
+
+**Коммит:** см. следующий коммит в `git log`.
