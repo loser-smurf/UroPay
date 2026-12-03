@@ -95,6 +95,23 @@ Wallet, voice and transactions are not wired up yet.
 с демо-переводом $10: демонстрация обязана проходить на чистой конфигурации. **Секретов в конфиге
 нет:** ключ и Gemini API key — в Keychain, RPC-URL с ключом в пути — тоже.
 
+## Импорт ключа (вручную)
+
+Ключ кладётся в Keychain только кодом `uropay_signer::wallet::import` — он создаёт item
+`com.uropay.wallet` / `default` с `SecAccessControl::USER_PRESENCE` и
+`AccessibleWhenPasscodeSetThisDeviceOnly`, проверяет адрес и пишет `wallet.json`:
+
+```rust
+let store = uropay_signer::macos::MacKeychain::new();
+let state = uropay_signer::StateFile::default_path()?;
+let key = uropay_signer::WalletKey::parse(&key_hex)?;   // ввод скрытый, не из argv/env/файла
+uropay_signer::wallet::import(&store, &state, &key)?;   // ключ стирается при дропе
+```
+
+`security add-generic-password` не подходит: без `SecAccessControl` macOS отдаст ключ без
+Touch ID, и пункт 4.4 не будет выполнен по-настоящему. Ключ никогда не попадает в аргументы
+CLI, переменные окружения, файлы и логи; в чат его присылать не нужно.
+
 ## Коды выхода
 
 | Категория | Когда | Код |

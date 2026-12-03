@@ -781,3 +781,26 @@ USDC `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`, factory
   `ApproveRequired`; полный прогон — в 4.11.
 
 **Коммит:** см. следующий коммит в `git log`.
+
+**Проверки 4.11/4.4 на живой машине (runbook)**
+
+Разработчик импортирует ключ сам; ключ в чат не попадает. Ожидаемый контракт:
+
+| Что | Значение |
+|---|---|
+| config | `~/Library/Application Support/UroPay/config.json`, `0600`, `version: 1`, `chain_id: 11155111`, `rpc_url: https://…` |
+| Keychain item | `com.uropay.wallet` / `default`, `USER_PRESENCE`, `AccessibleWhenPasscodeSetThisDeviceOnly` |
+| Состояние | `wallet.json` с публичным адресом пишет `wallet::import` |
+
+Команды после импорта:
+
+```bash
+uropay balance                      # без промпта: адрес публичный
+cargo test -p uropay-signer --test keychain_live -- --ignored   # 4.4: ОС требует Touch ID
+uropay send --to 0x… --amount 10    # 4.11: карточка → yes → Touch ID → receipt
+uropay swap --amount 0.01           # 4.11: ETH → USDC
+```
+
+Хеши и номера блоков из `Confirmed` нужно прислать разработчику/вписать в этот журнал; после
+этого 4.4 и 4.11 можно отметить. До прогона оба пункта остаются открытыми: подписей и
+отправок не было.
