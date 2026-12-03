@@ -33,3 +33,5 @@
 | `0003-integer-money.md` | Деньги — только целые числа, без `f32`/`f64` |
 | `0004-config-format.md` | Конфиг: wire-типы, версия, атомарная запись, права 0600 |
 | `0005-error-kinds.md` | Ошибки: четыре категории, `#[source]`, скраббинг внешнего текста |
+| `0006-keychain-integration.md` | Keychain: `security-framework` напрямую, а не `keyring` |
+| `0007-key-crate.md` | Ключ и вывод адреса: `k256` со своим `WalletKey`, а не `alloy-signer-local` |
