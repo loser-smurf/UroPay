@@ -278,24 +278,45 @@ async fn broadcast(
 
 /// Executes an authorized USDC or ETH transfer.
 ///
+/// Exactly one of `to` (an address) or `ens` (a name) is accepted. An ENS name is resolved
+/// before planning and re-resolved under the lock, before the key is read.
+///
 /// # Errors
 ///
 /// Policy, limit, confirmation and RPC errors. A user cancellation is
 /// [`Error::AuthCancelled`] and leaves no journal record, no reserve and no signature.
 pub async fn send_transfer(
     config: &Config,
-    to: &str,
+    to: Option<&str>,
+    ens: Option<&str>,
     amount: &str,
     token: &str,
 ) -> Result<Outcome> {
     let token = Token::from_symbol(token)?;
-    let recipient: Recipient = to.parse()?;
     let amount = TokenAmount::parse(token, amount)?;
 
     let data_dir = config::default_data_dir()?;
     let state = StateFile::default_path()?;
     let sender = state.address()?;
     let network = ChainClient::connect(rpc_url(config)?).await?;
+
+    // An ENS name is resolved here and checked again after the confirmation, before the
+    // key is read: a name that moved demands a new confirmation (stage 5.7).
+    let (recipient, ens_name) = match (to, ens) {
+        (Some(address), None) => (address.parse::<Recipient>()?, None),
+        (None, Some(name)) => (
+            uropay_chain::ens::resolve(&network, name)
+                .await?
+                .ok_or(Error::EnsNotFound)?,
+            Some(name.to_string()),
+        ),
+        (Some(_), Some(_)) => {
+            return Err(Error::ConfirmationRequired);
+        }
+        (None, None) => {
+            return Err(Error::ZeroRecipient);
+        }
+    };
 
     let holdings = network.holdings(sender).await?;
     let fees = network.fees().await?;
@@ -328,6 +349,10 @@ pub async fn send_transfer(
     present_and_confirm(&transfer_card(&plan, usd))?;
 
     let _lock = WalletLock::acquire(&data_dir)?;
+
+    if let Some(name) = &ens_name {
+        uropay_chain::ens::recheck(&network, name, plan.recipient().address()).await?;
+    }
 
     let fresh = network.holdings(sender).await?;
     recheck_common(

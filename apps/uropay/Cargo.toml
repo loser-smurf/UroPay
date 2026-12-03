@@ -19,6 +19,7 @@ uropay-signer.workspace = true
 uropay-chain.workspace = true
 uropay-uniswap.workspace = true
 uropay-policy.workspace = true
+uropay-intent.workspace = true
 alloy-primitives.workspace = true
 
 clap.workspace = true
@@ -26,3 +27,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio.workspace = true
 fs2.workspace = true
+zeroize.workspace = true

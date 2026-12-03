@@ -35,6 +35,10 @@ pub const SWAP_ROUTER_02: Address = address!("0x3bFA4769FB09eefC5a80d6E87c3B9C65
 /// Source: <https://developers.uniswap.org/docs/protocols/v3/deployments/v3-ethereum-deployments>
 pub const QUOTER_V2: Address = address!("0xEd1f6473345F45b75F8179591dd5bA1888CF2FB3");
 
+/// Canonical ENS registry. ENS is deployed at the same address on Sepolia and mainnet;
+/// UroPay uses it to resolve names to addresses before a confirmation (stage 5.7).
+pub const ENS_REGISTRY: Address = address!("0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e");
+
 /// Uniswap v3 factory on Sepolia, needed to find pools by fee tier.
 ///
 /// Source: <https://developers.uniswap.org/docs/protocols/v3/deployments/v3-ethereum-deployments>

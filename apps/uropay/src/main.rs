@@ -14,7 +14,9 @@
 //! tell a security stop from a network hiccup without parsing text.
 
 mod cli;
+mod contacts;
 mod flow;
+mod intent;
 mod logging;
 
 use std::process::ExitCode;
@@ -83,6 +85,8 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Plan(args)) => plan(&config, args).await,
         Some(Command::Quote(args)) => quote(&config, args).await,
         Some(Command::Send(args)) => send(&config, args).await,
+        Some(Command::Intent(args)) => intent::run(&config, &args).await,
+        Some(Command::Contacts(args)) => contacts::run(&config, &args),
         Some(Command::Swap(args)) => swap(&config, args).await,
     }
 }
@@ -200,7 +204,14 @@ async fn quote(config: &Config, args: QuoteArgs) -> Result<()> {
 
 /// Sends a transfer through the authorized path: card, confirmation, Touch ID, receipt.
 async fn send(config: &Config, args: SendArgs) -> Result<()> {
-    let outcome = flow::send_transfer(config, &args.to, &args.amount, &args.token).await?;
+    let outcome = flow::send_transfer(
+        config,
+        args.to.as_deref(),
+        args.ens.as_deref(),
+        &args.amount,
+        &args.token,
+    )
+    .await?;
     report(outcome);
     Ok(())
 }

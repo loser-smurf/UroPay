@@ -351,6 +351,68 @@ pub enum Error {
         detail: ExternalText,
     },
 
+    /// The Gemini API key is not stored in the Keychain.
+    #[error("the Gemini API key is not in the Keychain; store it first")]
+    GeminiNotConfigured,
+
+    /// The Gemini API could not be reached.
+    #[error("Gemini is unavailable: the request did not complete")]
+    GeminiUnavailable,
+
+    /// Gemini answered with an error.
+    ///
+    /// The detail is scrubbed before it can be displayed or logged.
+    #[error("Gemini rejected the request (HTTP {code}): {detail}")]
+    GeminiRejected {
+        /// HTTP status code.
+        code: u16,
+        /// Scrubbed detail text.
+        detail: ExternalText,
+    },
+
+    /// Gemini answered, but not with an envelope UroPay understands.
+    #[error("malformed Gemini response: {detail}")]
+    GeminiMalformed {
+        /// Scrubbed description of what went wrong.
+        detail: ExternalText,
+    },
+
+    // ------------------------------------------------------------------ intent
+    /// The model's answer is not a supported, unambiguous intent.
+    ///
+    /// The reason is a fixed phrase: the model's text is untrusted and never echoed.
+    #[error("the model's answer is not a supported intent: {reason}")]
+    IntentInvalid {
+        /// What is wrong, as a fixed phrase.
+        reason: &'static str,
+    },
+
+    /// No contact with that name exists locally.
+    #[error("no contact with that name in the local address book")]
+    ContactNotFound,
+
+    /// A contact name matches more than one address; the user has to choose.
+    #[error("that name matches {count} contacts; choose one")]
+    ContactAmbiguous {
+        /// How many contacts matched.
+        count: usize,
+    },
+
+    /// The command's audio is larger than the accepted limit.
+    #[error("the audio command is larger than the {max_bytes} byte limit")]
+    AudioTooLarge {
+        /// Limit that was exceeded.
+        max_bytes: usize,
+    },
+
+    /// An ENS name does not resolve on Sepolia.
+    #[error("the ENS name does not resolve on Sepolia")]
+    EnsNotFound,
+
+    /// An ENS name resolved to a different address than the one the user confirmed.
+    #[error("the ENS name now resolves to another address; confirm the new address first")]
+    EnsChanged,
+
     // ------------------------------------------------------------------- system
     /// Another UroPay operation holds the wallet lock.
     #[error("another operation is in progress for this wallet; try again when it finishes")]
@@ -473,6 +535,53 @@ pub enum Error {
         reason: &'static str,
     },
 
+    /// The local address book could not be read.
+    #[error("cannot read the address book at {path}: {source}")]
+    ContactsRead {
+        /// File that failed.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The local address book could not be parsed.
+    #[error("cannot parse the address book at {path}: {source}")]
+    ContactsParse {
+        /// File that failed.
+        path: PathBuf,
+        /// Underlying JSON error.
+        #[source]
+        source: serde_json::Error,
+    },
+
+    /// The local address book could not be written.
+    #[error("cannot write the address book at {path}: {source}")]
+    ContactsWrite {
+        /// File that failed.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The local address book contains an invalid entry.
+    #[error("invalid address book: {reason}")]
+    ContactsInvalid {
+        /// What exactly is wrong.
+        reason: &'static str,
+    },
+
+    /// The command's audio file could not be read.
+    #[error("cannot read the audio command at {path}: {source}")]
+    AudioRead {
+        /// File that failed.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// The target platform has no private-file permissions to enforce.
     #[error("this platform does not support restricting configuration file permissions")]
     UnsupportedPlatform,
@@ -501,7 +610,13 @@ impl Error {
             | Self::AddressMismatch
             | Self::KeyAlreadyExists
             | Self::AuthCancelled
-            | Self::ConfirmationRequired => ErrorKind::Security,
+            | Self::ConfirmationRequired
+            | Self::IntentInvalid { .. }
+            | Self::ContactNotFound
+            | Self::ContactAmbiguous { .. }
+            | Self::AudioTooLarge { .. }
+            | Self::EnsNotFound
+            | Self::EnsChanged => ErrorKind::Security,
 
             Self::InvalidAmount
             | Self::TooManyDecimals { .. }
@@ -528,9 +643,12 @@ impl Error {
             | Self::SlippageTooHigh { .. }
             | Self::LimitsInverted { .. } => ErrorKind::Financial,
 
-            Self::RpcUnavailable | Self::RpcRejected { .. } | Self::RpcMalformed { .. } => {
-                ErrorKind::Network
-            }
+            Self::RpcUnavailable
+            | Self::RpcRejected { .. }
+            | Self::RpcMalformed { .. }
+            | Self::GeminiUnavailable
+            | Self::GeminiRejected { .. }
+            | Self::GeminiMalformed { .. } => ErrorKind::Network,
 
             Self::RpcNotConfigured
             | Self::LockUnavailable
@@ -550,6 +668,12 @@ impl Error {
             | Self::ConfigEncode { .. }
             | Self::ConfigWrite { .. }
             | Self::ConfigPermissions { .. }
+            | Self::GeminiNotConfigured
+            | Self::ContactsRead { .. }
+            | Self::ContactsParse { .. }
+            | Self::ContactsWrite { .. }
+            | Self::ContactsInvalid { .. }
+            | Self::AudioRead { .. }
             | Self::UnsupportedPlatform => ErrorKind::System,
         }
     }

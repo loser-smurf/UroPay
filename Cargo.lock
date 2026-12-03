@@ -3100,9 +3100,11 @@ dependencies = [
  "tracing-subscriber",
  "uropay-chain",
  "uropay-core",
+ "uropay-intent",
  "uropay-policy",
  "uropay-signer",
  "uropay-uniswap",
+ "zeroize",
 ]
 
 [[package]]
@@ -3126,6 +3128,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "uropay-intent"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uropay-core",
+ "zeroize",
 ]
 
 [[package]]

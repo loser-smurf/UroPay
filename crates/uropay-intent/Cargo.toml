@@ -1,0 +1,23 @@
+[package]
+name = "uropay-intent"
+description = "UroPay intent: strict intent types, contacts and the Gemini boundary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+uropay-core.workspace = true
+alloy-primitives.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true

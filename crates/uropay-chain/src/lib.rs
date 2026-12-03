@@ -13,3 +13,4 @@ pub mod client;
 pub mod contracts;
 
 pub use client::{ChainClient, Fees, Holdings, Receipt};
+pub mod ens;

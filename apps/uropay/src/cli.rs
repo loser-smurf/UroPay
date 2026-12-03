@@ -48,14 +48,21 @@ pub enum Command {
     Send(SendArgs),
     /// Swaps ETH/USDC after the card and Touch ID. This one does send.
     Swap(SwapArgs),
+    /// Turns one spoken command into a checked plan. Does not sign and does not send.
+    Intent(IntentArgs),
+    /// Manages the local address book (`contacts.json`).
+    Contacts(ContactsArgs),
 }
 
 /// Arguments of `uropay send`.
 #[derive(Debug, Args)]
 pub struct SendArgs {
-    /// Recipient address with a valid EIP-55 checksum.
-    #[arg(long)]
-    pub to: String,
+    /// Recipient address with a valid EIP-55 checksum. Required unless `--ens` is given.
+    #[arg(long, conflicts_with = "ens")]
+    pub to: Option<String>,
+    /// Recipient ENS name; resolved locally and checked again before signing.
+    #[arg(long, conflicts_with = "to")]
+    pub ens: Option<String>,
     /// Amount in whole tokens, e.g. `10` or `1.5`.
     #[arg(long)]
     pub amount: String,
@@ -76,6 +83,37 @@ pub struct SwapArgs {
     /// Token bought: `USDC` (default) or `ETH`.
     #[arg(long, default_value = "usdc")]
     pub to: String,
+}
+
+/// Arguments of `uropay intent`.
+#[derive(Debug, Args)]
+pub struct IntentArgs {
+    /// Audio file with exactly one spoken command (wav, mp3, m4a, ogg or webm).
+    #[arg(long, conflicts_with = "response")]
+    pub audio: Option<String>,
+    /// A saved Gemini answer, for offline checks and tests. Validated exactly the same way.
+    #[arg(long, conflicts_with = "audio")]
+    pub response: Option<String>,
+    /// Gemini model name; the key itself never comes from here.
+    #[arg(long, default_value = uropay_intent::DEFAULT_MODEL)]
+    pub model: String,
+    /// Address book to use instead of the default next to the config.
+    #[arg(long)]
+    pub contacts: Option<String>,
+}
+
+/// Arguments of `uropay contacts`.
+#[derive(Debug, Args)]
+pub struct ContactsArgs {
+    /// Name to add.
+    #[arg(long)]
+    pub add: Option<String>,
+    /// Address for `--add`; must have a valid EIP-55 checksum.
+    #[arg(long)]
+    pub address: Option<String>,
+    /// Print every entry.
+    #[arg(long)]
+    pub list: bool,
 }
 
 /// Arguments of `uropay quote`.
