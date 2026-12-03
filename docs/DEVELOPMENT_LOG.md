@@ -958,3 +958,72 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
 - Автоматический перезапуск listener'а после отключения устройства — этап 7.2.
 
 **Коммит:** см. следующий коммит в `git log`.
+
+---
+
+## 2026-12-03 — Этап 7.1, 7.4–7.8. Оболочка операции и настройки
+
+**Сделано**
+
+- **7.1** Три режима: `app`, `voice`, `settings`. Авторизация одна: `app` вызывает те же
+  `flow::send_transfer`/`flow::send_swap`, что и CLI; в `apps/uropay/src/app.rs` нет
+  `wallet::load`, `sign_eip1559` и `uropay_signer` — проверяется тестом по production-части.
+- **7.4** MVP-экран в терминале: «Слушаю…», запись одной команды, статусы, Ctrl-C шлёт
+  `cancel` в listener и даёт `VoiceCancelled` без аудио; ошибки распознавания/сети —
+  понятным текстом. Графическое окно — P1.
+- **7.5** Карточка: сеть, активы, суммы, получатель (адрес/контакт/ENS), котировка,
+  проскальзывание, комиссии, approve/симуляция и строка `Checks: policy passed` только
+  после фактического `Policy::evaluate`.
+- **7.6** Touch ID привязан к плану: ключ читается после подтверждения и под `wallet.lock`;
+  во время исполнения второй операции нет — lock держится до receipt. Отмена — без подписи.
+- **7.7** `Confirmed` печатает номер блока, хеш и `sepolia.etherscan.io/tx/<hash>`;
+  `Pending` — хеш и честное «статус неизвестен, повторов не было».
+- **7.8** `uropay settings`: RPC (не печатается), slippage, дневной/разовый лимиты, locale;
+  ключи — только `exists` → `wallet present/missing`, `gemini present/missing`, без чтения
+  и без Touch ID. Микрофон — `voice --list-devices`, контакты — `contacts`.
+- **i18n** строки app/settings EN/RU; `settings --locale en|ru` с валидацией.
+
+**Решения**
+
+- ИИ: MVP-экран — терминал, а не AppKit (ADR 0011): критерий требует «увидеть параметры и
+  подтвердить», а не конкретный UI-фреймворк; окно и menu bar — P1.
+- ИИ: `settings` не умеет импортировать ключи: ключ — не настройка, а отдельная операция
+  с Touch ID.
+- ИИ: Ctrl-C — это `cancel`, а не убийство процесса: listener отвечает `done`, журнал и
+  лимит остаются чистыми.
+- ИИ: `default-members = ["apps/uropay"]` в workspace, чтобы `cargo run` не становился
+  двусмысленным после появления второго бинаря.
+
+**Проверки**
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok, 0 предупреждений |
+| `cargo test --workspace` | **286 passed, 7 ignored** (app 19) |
+| `uropay settings --per-payment-cents 2000 --daily-cents 7000 --slippage-bps 150 --locale ru` | сохранено, вывод: `Ru`, `150 bps`, `$20.00 / $70.00`, RPC `not configured`, Wallet `not imported`, Keychain `wallet missing, Gemini missing` |
+| `uropay settings --locale fr` | `system`: locale must be `en` or `ru`, exit 1 |
+| `uropay app --help` | `--model`, `--device`, `--contacts`; отправка только через карточку и Touch ID |
+| `uropay voice --list-devices` | живые устройства (этап 6), без записи |
+
+**Найдено**
+
+- `TokenAmount` не умел отдать сумму без символа, а planner'ы принимают пользовательскую
+  строку: добавлен `to_decimal_string()` с round-trip тестом, а `Display` теперь строится
+  на нём — один формат, не два.
+- Тест «в оболочке нет второй двери» падал на собственных строках `wallet::load`; теперь
+  проверяется только production-часть до `#[cfg(test)]`.
+- `settings` сначала использовал `ConfigParse` с искусственной io-ошибкой для локали;
+  добавлен честный `Error::SettingInvalid`.
+- `cargo run` стал двусмысленным после второго бинаря; добавлен `default-members`.
+
+**Не проверялось**
+
+- **7.4–7.7 вживую.** Нужны TCC-разрешение на микрофон, ключ Gemini в Keychain и Touch ID:
+  `uropay voice --record-only`, затем `uropay app`. Код и протокол проверены юнит-тестами
+  и живым перечислением устройств; подписи и отправки не было.
+- **7.2, 7.3, 7.9, 7.10** — P1: menu bar, единственный экземпляр, горячая клавиша,
+  иконки/installer/подпись, mock-состояния не реализованы. Критерий этапа они не блокируют.
+- Системные macOS Contacts, Vosk wake word — P1, открыты с этапов 5/6.
+
+**Коммит:** см. следующий коммит в `git log`.
