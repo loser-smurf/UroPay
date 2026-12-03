@@ -214,6 +214,38 @@ pub enum Error {
     #[error("slippage of 0 bps cannot execute: any price movement would revert the swap")]
     SlippageZero,
 
+    /// The swap deadline is already in the past: the call would revert.
+    #[error("swap deadline has passed")]
+    DeadlineExpired,
+
+    /// The swap deadline is further away than the hard cap.
+    ///
+    /// A quote that may sit on screen for hours is not a quote the user reviewed.
+    #[error("swap deadline is more than {max_seconds} seconds away")]
+    DeadlineTooFar {
+        /// Hard cap in seconds.
+        max_seconds: u64,
+    },
+
+    /// The Uniswap fee tier is not one UroPay supports.
+    #[error("unsupported Uniswap fee tier: {fee}")]
+    UnsupportedFeeTier {
+        /// Fee in hundredths of a basis point (500 = 0.05%).
+        fee: u32,
+    },
+
+    /// The Uniswap factory has no pool for this pair at this fee tier, or the pool is
+    /// empty. A quote cannot be produced and the swap must not be attempted.
+    #[error("no Uniswap pool with liquidity for this pair at fee tier {fee}")]
+    PoolNotFound {
+        /// Fee tier that was asked for.
+        fee: u32,
+    },
+
+    /// Slippage rounding left `amountOutMinimum` at zero: the swap has no price floor.
+    #[error("amountOutMinimum is zero: the swap would have no price protection")]
+    ZeroMinimumOut,
+
     /// Slippage exceeds the hard cap.
     ///
     /// The cap cannot be raised from configuration: past it a swap is not a swap,
@@ -423,6 +455,11 @@ impl Error {
             | Self::NotEnoughFunds { .. }
             | Self::NotEnoughForGas
             | Self::FeeInconsistent
+            | Self::DeadlineExpired
+            | Self::DeadlineTooFar { .. }
+            | Self::UnsupportedFeeTier { .. }
+            | Self::PoolNotFound { .. }
+            | Self::ZeroMinimumOut
             | Self::Overflow
             | Self::InsufficientAmount
             | Self::TokenMismatch
@@ -501,6 +538,21 @@ mod tests {
         );
 
         for error in [Error::NotEnoughForGas, Error::FeeInconsistent] {
+            assert_eq!(error.kind(), ErrorKind::Financial);
+            assert_eq!(error.exit_code(), 2);
+            assert!(!error.is_retryable());
+        }
+    }
+
+    #[test]
+    fn swap_preconditions_are_financial_errors() {
+        for error in [
+            Error::DeadlineExpired,
+            Error::DeadlineTooFar { max_seconds: 300 },
+            Error::UnsupportedFeeTier { fee: 1234 },
+            Error::PoolNotFound { fee: 3_000 },
+            Error::ZeroMinimumOut,
+        ] {
             assert_eq!(error.kind(), ErrorKind::Financial);
             assert_eq!(error.exit_code(), 2);
             assert!(!error.is_retryable());

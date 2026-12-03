@@ -1,0 +1,19 @@
+[package]
+name = "uropay-uniswap"
+description = "UroPay uniswap: QuoterV2 quotes, SwapRouter02 calldata and swap simulation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+uropay-core.workspace = true
+uropay-chain.workspace = true
+
+alloy-primitives.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

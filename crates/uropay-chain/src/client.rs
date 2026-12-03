@@ -206,6 +206,48 @@ impl ChainClient {
         })
     }
 
+    /// Reads a contract with `eth_call` and returns the raw return data.
+    ///
+    /// `from` and `value` are included only when they are meaningful: a read-only call
+    /// usually has neither, while a simulation of a swap needs both, because allowance
+    /// and balance checks depend on the sender.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RpcRejected`] with scrubbed detail when the call reverts (the node returns
+    /// an error for a reverted `eth_call`), plus the transport errors of
+    /// [`ChainClient::connect`].
+    pub async fn eth_call(
+        &self,
+        from: Option<Address>,
+        to: Address,
+        value: U256,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let tx = tx_object(from, to, value, data);
+        let result = self.call("eth_call", json!([tx, "latest"])).await?;
+        decode_hex_data(text_of(&result)?)
+    }
+
+    /// `eth_estimateGas` for one call.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ChainClient::eth_call`]; a revert becomes [`Error::RpcRejected`].
+    pub async fn eth_estimate_gas(
+        &self,
+        from: Address,
+        to: Address,
+        value: U256,
+        data: &[u8],
+    ) -> Result<u64> {
+        let tx = tx_object(Some(from), to, value, data);
+        let result = self.call("eth_estimateGas", json!([tx])).await?;
+        parse_quantity(text_of(&result)?)?
+            .try_into()
+            .map_err(|_| malformed("gas estimate does not fit in u64"))
+    }
+
     /// Balances and nonce of one address.
     ///
     /// # Errors
@@ -327,6 +369,63 @@ fn parse_quantity(text: &str) -> Result<U256> {
     }
 
     U256::from_str_radix(body, 16).map_err(|_| malformed("quantity does not fit in 256 bits"))
+}
+
+/// A JSON-RPC transaction object for `eth_call` / `eth_estimateGas`.
+fn tx_object(from: Option<Address>, to: Address, value: U256, data: &[u8]) -> Value {
+    let mut tx = json!({
+        "to": to.to_string(),
+        "data": hex_data(data),
+    });
+
+    if let Some(from) = from {
+        tx["from"] = Value::String(from.to_string());
+    }
+    if !value.is_zero() {
+        tx["value"] = Value::String(format!("0x{value:x}"));
+    }
+
+    tx
+}
+
+/// `0x`-prefixed lowercase hex of `bytes`.
+fn hex_data(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(2 + 2 * bytes.len());
+    out.push_str("0x");
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Decodes `0x`-prefixed hex return data, including the empty `0x` answer.
+fn decode_hex_data(text: &str) -> Result<Vec<u8>> {
+    let body = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .ok_or_else(|| malformed("return data is not 0x-prefixed"))?;
+
+    if body.len() % 2 != 0 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(malformed("return data is not valid hex"));
+    }
+
+    let mut bytes = Vec::with_capacity(body.len() / 2);
+    for chunk in body.as_bytes().chunks_exact(2) {
+        let [high, low] = chunk else {
+            return Err(malformed("return data is not valid hex"));
+        };
+        let high = (*high as char)
+            .to_digit(16)
+            .ok_or_else(|| malformed("return data is not valid hex"))?;
+        let low = (*low as char)
+            .to_digit(16)
+            .ok_or_else(|| malformed("return data is not valid hex"))?;
+        bytes.push(((high << 4) | low) as u8);
+    }
+
+    Ok(bytes)
 }
 
 /// ABI calldata for `balanceOf(address)`.

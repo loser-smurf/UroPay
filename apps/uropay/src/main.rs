@@ -24,8 +24,9 @@ use uropay_core::config;
 use uropay_core::plan::{plan_transfer, ChainSnapshot};
 use uropay_core::{Config, Error, Recipient, Result, Token, TokenAmount, TransferAction};
 use uropay_signer::StateFile;
+use uropay_uniswap::{min_amount_out, quote_exact_input_single, FEE_TIER};
 
-use crate::cli::{Cli, Command, PlanArgs};
+use crate::cli::{Cli, Command, PlanArgs, QuoteArgs};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -79,6 +80,7 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Check) => check(&config).await,
         Some(Command::Balance) => balance(&config).await,
         Some(Command::Plan(args)) => plan(&config, args).await,
+        Some(Command::Quote(args)) => quote(&config, args).await,
     }
 }
 
@@ -169,6 +171,29 @@ async fn plan(config: &Config, args: PlanArgs) -> Result<()> {
     Ok(())
 }
 
+/// Quotes a swap through QuoterV2 and shows the slippage floor. Nothing is signed.
+async fn quote(config: &Config, args: QuoteArgs) -> Result<()> {
+    let token_in = Token::from_symbol(&args.from)?;
+    let token_out = Token::from_symbol(&args.to)?;
+    let amount_in = TokenAmount::parse(token_in, &args.amount)?;
+
+    let client = ChainClient::connect(rpc_url(config)?).await?;
+    let quote = quote_exact_input_single(&client, token_in, token_out, amount_in, FEE_TIER).await?;
+    let floor = min_amount_out(&quote, config.slippage_bps)?;
+
+    println!(
+        "Quote: {} → {} (fee tier {}, pool {})",
+        quote.amount_in(),
+        quote.amount_out(),
+        quote.fee_tier(),
+        quote.pool()
+    );
+    println!("amountOutMinimum at {} bps: {floor}", config.slippage_bps);
+    println!("Read-only: nothing is signed or sent.");
+
+    Ok(())
+}
+
 fn print_summary(config: &Config) {
     println!(
         "{} {} — bootstrap build.",
@@ -191,7 +216,7 @@ fn print_summary(config: &Config) {
     );
     println!(
         "Read-only: `uropay check` verifies the endpoint, `uropay balance` reads balances, \
-         `uropay plan` builds a transfer plan for review."
+         `uropay plan` builds a transfer plan, `uropay quote` prices a swap."
     );
     println!("Wallet, voice and transactions are not wired up yet.");
 }

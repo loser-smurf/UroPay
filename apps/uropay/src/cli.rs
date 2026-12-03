@@ -42,6 +42,22 @@ pub enum Command {
     /// Reads balances, nonce and EIP-1559 fees from Sepolia and refuses the plan if the
     /// amount, the token balance or the ETH for gas do not add up.
     Plan(PlanArgs),
+    /// Quotes an ETH/USDC swap through QuoterV2. Does not sign and does not send.
+    Quote(QuoteArgs),
+}
+
+/// Arguments of `uropay quote`.
+#[derive(Debug, Args)]
+pub struct QuoteArgs {
+    /// Amount in whole tokens, e.g. `1` or `0.01`.
+    #[arg(long)]
+    pub amount: String,
+    /// Token sold: `ETH` (default) or `USDC`.
+    #[arg(long, default_value = "eth")]
+    pub from: String,
+    /// Token bought: `USDC` (default) or `ETH`.
+    #[arg(long, default_value = "usdc")]
+    pub to: String,
 }
 
 /// Arguments of `uropay plan`.
@@ -134,6 +150,31 @@ mod tests {
                 Cli::try_parse_from(missing).is_err(),
                 "both sides are required"
             );
+        }
+    }
+
+    #[test]
+    fn quote_takes_amount_and_both_sides() {
+        let cli = Cli::try_parse_from(["uropay", "quote", "--amount", "1"]).expect("quote");
+        match cli.command {
+            Some(Command::Quote(args)) => {
+                assert_eq!(args.amount, "1");
+                assert_eq!(args.from, "eth");
+                assert_eq!(args.to, "usdc");
+            }
+            other => panic!("expected a quote command, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "uropay", "quote", "--amount", "10", "--from", "usdc", "--to", "eth",
+        ])
+        .expect("quote");
+        match cli.command {
+            Some(Command::Quote(args)) => {
+                assert_eq!(args.from, "usdc");
+                assert_eq!(args.to, "eth");
+            }
+            other => panic!("expected a quote command, got {other:?}"),
         }
     }
 

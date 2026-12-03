@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/uropay-core", "crates/uropay-signer", "crates/uropay-chain", "apps/uropay"]
+members = [
+    "crates/uropay-core",
+    "crates/uropay-signer",
+    "crates/uropay-chain",
+    "crates/uropay-uniswap",
+    "apps/uropay",
+]
 # Compile-only probes: их не собирает общий прогон и не тянет CI
 # (spikes/keychain-api — отдельный workspace, см. README рядом с ним).
 exclude = ["spikes/*"]
@@ -16,6 +22,7 @@ alloy-primitives = "1.7"
 uropay-core = { path = "crates/uropay-core" }
 uropay-signer = { path = "crates/uropay-signer" }
 uropay-chain = { path = "crates/uropay-chain" }
+uropay-uniswap = { path = "crates/uropay-uniswap" }
 
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }

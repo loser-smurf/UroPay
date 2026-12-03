@@ -3089,6 +3089,7 @@ dependencies = [
  "uropay-chain",
  "uropay-core",
  "uropay-signer",
+ "uropay-uniswap",
 ]
 
 [[package]]
@@ -3126,6 +3127,16 @@ dependencies = [
  "tempfile",
  "uropay-core",
  "zeroize",
+]
+
+[[package]]
+name = "uropay-uniswap"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "tokio",
+ "uropay-chain",
+ "uropay-core",
 ]
 
 [[package]]

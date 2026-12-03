@@ -17,6 +17,7 @@ workspace = true
 uropay-core.workspace = true
 uropay-signer.workspace = true
 uropay-chain.workspace = true
+uropay-uniswap.workspace = true
 
 clap.workspace = true
 tracing.workspace = true
