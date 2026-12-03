@@ -19,7 +19,10 @@ use uropay_intent::Intent;
 
 use crate::cli::AppArgs;
 use crate::flow::{self, Outcome};
+use crate::i18n;
 use crate::intent;
+use crate::portfolio;
+use crate::speak;
 use crate::voice;
 
 fn say(config: &Config, en: &str, ru: &str) {
@@ -45,6 +48,7 @@ pub async fn run(config: &Config, args: &AppArgs) -> Result<()> {
 
     // A saved answer is the same strict path without the microphone and without Gemini:
     // useful for a scripted demo and for checks on a machine with no microphone.
+    speak::say(config, speak::Phrase::Listening);
     let intent = match &args.response {
         Some(path) => {
             let intent_args = crate::cli::IntentArgs {
@@ -55,8 +59,20 @@ pub async fn run(config: &Config, args: &AppArgs) -> Result<()> {
             };
             intent::understand(&intent_args, &config::default_data_dir()?).await?
         }
-        None => voice::capture_intent(&args.model, args.device.as_deref()).await?,
+        None => {
+            voice::capture_intent(
+                config,
+                &args.model,
+                args.device.as_deref().or(config.voice_device.as_deref()),
+            )
+            .await?
+        }
     };
+    i18n::say(
+        config,
+        "Understood the command; checking it locally…",
+        "Команда распознана; проверяю локально…",
+    );
     let data_dir = config::default_data_dir()?;
     let book_path = args
         .contacts
@@ -66,9 +82,16 @@ pub async fn run(config: &Config, args: &AppArgs) -> Result<()> {
 
     // Local resolution needs the same Sepolia client the planner uses; `send_transfer`
     // re-reads chain ID, balances and fees again under the lock before signing.
+    speak::say(config, speak::Phrase::Confirming);
     let network = uropay_chain::ChainClient::connect(crate::rpc_url(config)?).await?;
 
+    if intent == Intent::Balance {
+        portfolio::show_for_voice(config).await?;
+        return Ok(());
+    }
+
     let outcome = match intent {
+        Intent::Balance => unreachable!("handled above"),
         Intent::Transfer(transfer) => {
             let (to, label) =
                 intent::resolve_recipient(&network, &book_path, &transfer.recipient).await?;
@@ -118,6 +141,10 @@ pub async fn run(config: &Config, args: &AppArgs) -> Result<()> {
         }
     };
 
+    match &outcome {
+        Outcome::Confirmed { .. } => speak::say(config, speak::Phrase::Confirmed),
+        Outcome::Pending { .. } => speak::say(config, speak::Phrase::Failed),
+    }
     report(config, &outcome);
     Ok(())
 }

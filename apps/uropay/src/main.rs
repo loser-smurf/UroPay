@@ -17,10 +17,17 @@ mod app;
 mod cli;
 mod contacts;
 mod flow;
+mod i18n;
 mod intent;
 mod logging;
+mod macos_contacts;
+mod portfolio;
 mod settings;
+mod sound;
+mod speak;
+mod tokens;
 mod voice;
+mod wallet_cmd;
 
 use std::process::ExitCode;
 
@@ -57,7 +64,13 @@ fn main() -> ExitCode {
                 error = %error,
                 "uropay failed"
             );
-            eprintln!("uropay: {} error: {error}", error.kind());
+            // The language is the user's setting; an unreadable config falls back to the
+            // default language instead of hiding the error behind a second failure.
+            let locale = config::default_path()
+                .and_then(|path| Config::load_or_default(&path))
+                .map(|config| config.locale)
+                .unwrap_or_default();
+            eprintln!("uropay: {}: {}", error.kind(), error.localized(locale));
             ExitCode::from(error.exit_code())
         }
     }
@@ -93,6 +106,9 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Voice(args)) => voice::run(&config, &args).await,
         Some(Command::App(args)) => app::run(&config, &args).await,
         Some(Command::Settings(args)) => settings::run(&config, &args),
+        Some(Command::Portfolio(args)) => portfolio::run(&config, &args),
+        Some(Command::Wallet(args)) => wallet_cmd::run(&args),
+        Some(Command::Tokens(args)) => tokens::run(&config, &args).await,
         Some(Command::Swap(args)) => swap(&config, args).await,
     }
 }
@@ -112,9 +128,24 @@ async fn check(config: &Config) -> Result<()> {
     );
 
     let fees = client.fees().await?;
-    println!("Base fee: {} wei", fees.base_fee_per_gas);
-    println!("Priority fee: {} wei", fees.max_priority_fee_per_gas);
-    println!("Max fee: {} wei", fees.max_fee_per_gas);
+    i18n::say(
+        config,
+        &format!("Base fee: {} wei", fees.base_fee_per_gas),
+        &format!("Базовая комиссия: {} wei", fees.base_fee_per_gas),
+    );
+    i18n::say(
+        config,
+        &format!("Priority fee: {} wei", fees.max_priority_fee_per_gas),
+        &format!(
+            "Приоритетная комиссия: {} wei",
+            fees.max_priority_fee_per_gas
+        ),
+    );
+    i18n::say(
+        config,
+        &format!("Max fee: {} wei", fees.max_fee_per_gas),
+        &format!("Максимальная комиссия: {} wei", fees.max_fee_per_gas),
+    );
 
     Ok(())
 }
@@ -130,10 +161,18 @@ async fn balance(config: &Config) -> Result<()> {
     let client = ChainClient::connect(rpc_url(config)?).await?;
     let holdings = client.holdings(address).await?;
 
-    println!("Address: {address}");
+    i18n::say(
+        config,
+        &format!("Address: {address}"),
+        &format!("Адрес: {address}"),
+    );
     println!("ETH: {}", holdings.eth);
     println!("USDC: {}", holdings.usdc);
-    println!("Next nonce: {}", holdings.nonce);
+    i18n::say(
+        config,
+        &format!("Next nonce: {}", holdings.nonce),
+        &format!("Следующий nonce: {}", holdings.nonce),
+    );
 
     Ok(())
 }
@@ -178,9 +217,23 @@ async fn plan(config: &Config, args: PlanArgs) -> Result<()> {
     };
     let plan = plan_transfer(action, sender, &snapshot)?;
 
-    println!("{plan}");
-    println!("Gas limit: {}", plan.gas_limit());
-    println!("Not signed and not sent: authorization and sending are stage 4.");
+    let labels = i18n::labels(config.locale);
+    println!("{}", labels.operation_transfer);
+    println!("{}{}", labels.from, plan.sender());
+    println!("{}{}", labels.to, plan.recipient());
+    println!("{}{}", labels.amount, plan.amount());
+    println!(
+        "{}{} (gas limit {})",
+        labels.fee_cap,
+        TokenAmount::from_base_units(Token::Eth, plan.fee_ceiling()),
+        plan.gas_limit()
+    );
+    println!("{}{}", labels.nonce, plan.nonce());
+    println!("{}{}", labels.plan_id, plan.id());
+    println!("{}unix {}", labels.expires, plan.expires_at_unix());
+    println!("{}{}", labels.network, plan.chain());
+    println!();
+    println!("{}", labels.not_signed);
 
     Ok(())
 }
@@ -195,15 +248,33 @@ async fn quote(config: &Config, args: QuoteArgs) -> Result<()> {
     let quote = quote_exact_input_single(&client, token_in, token_out, amount_in, FEE_TIER).await?;
     let floor = min_amount_out(&quote, config.slippage_bps)?;
 
-    println!(
-        "Quote: {} → {} (fee tier {}, pool {})",
-        quote.amount_in(),
-        quote.amount_out(),
-        quote.fee_tier(),
-        quote.pool()
+    i18n::say(
+        config,
+        &format!(
+            "Quote: {} → {} (fee tier {}, pool {})",
+            quote.amount_in(),
+            quote.amount_out(),
+            quote.fee_tier(),
+            quote.pool()
+        ),
+        &format!(
+            "Котировка: {} → {} (fee tier {}, пул {})",
+            quote.amount_in(),
+            quote.amount_out(),
+            quote.fee_tier(),
+            quote.pool()
+        ),
     );
-    println!("amountOutMinimum at {} bps: {floor}", config.slippage_bps);
-    println!("Read-only: nothing is signed or sent.");
+    i18n::say(
+        config,
+        &format!("amountOutMinimum at {} bps: {floor}", config.slippage_bps),
+        &format!("Минимум на выходе при {} bps: {floor}", config.slippage_bps),
+    );
+    i18n::say(
+        config,
+        "Read-only: nothing is signed or sent.",
+        "Только чтение: ничего не подписано и не отправлено.",
+    );
 
     Ok(())
 }
@@ -218,29 +289,32 @@ async fn send(config: &Config, args: SendArgs) -> Result<()> {
         &args.token,
     )
     .await?;
-    report(outcome);
+    report(config, outcome);
     Ok(())
 }
 
 /// Swaps through the same authorized path.
 async fn swap(config: &Config, args: SwapArgs) -> Result<()> {
     let outcome = flow::send_swap(config, &args.amount, &args.from, &args.to).await?;
-    report(outcome);
+    report(config, outcome);
     Ok(())
 }
 
-fn report(outcome: flow::Outcome) {
+fn report(config: &Config, outcome: flow::Outcome) {
+    let labels = i18n::labels(config.locale);
     match outcome {
         flow::Outcome::Confirmed { hash, block_number } => {
-            println!("Confirmed in block {block_number}.");
-            println!("Hash: {hash}");
-            println!("Explorer: https://sepolia.etherscan.io/tx/{hash}");
+            println!("{}{block_number}.", labels.confirmed);
+            println!("{}{hash}", labels.hash);
+            println!("{}{hash}", labels.explorer);
         }
         flow::Outcome::Pending { hash } => {
-            println!("Pending: the node did not return a receipt in time.");
-            println!("Hash: {hash}");
-            println!(
-                "Status is unknown; nothing was retried. Check this hash before anything else."
+            println!("{}", labels.pending);
+            println!("{}{hash}", labels.hash);
+            i18n::say(
+                config,
+                "Status is unknown; nothing was retried. Check this hash before anything else.",
+                "Статус неизвестен; повторов не было. Сначала проверьте этот хеш.",
             );
         }
     }

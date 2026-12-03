@@ -190,6 +190,9 @@ pub async fn run_intent(config: &Config, args: &IntentArgs, intent: Intent) -> R
     let now = now_unix();
 
     match intent {
+        Intent::Balance => {
+            crate::portfolio::show_for_voice(config).await?;
+        }
         Intent::Transfer(transfer) => {
             let (to, label) = resolve_recipient(&network, &book_path, &transfer.recipient).await?;
             let snapshot = ChainSnapshot {

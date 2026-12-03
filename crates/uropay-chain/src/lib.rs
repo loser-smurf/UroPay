@@ -11,6 +11,8 @@
 
 pub mod client;
 pub mod contracts;
+pub mod erc20;
 
 pub use client::{ChainClient, Fees, Holdings, Receipt};
+pub use erc20::{metadata, Metadata};
 pub mod ens;

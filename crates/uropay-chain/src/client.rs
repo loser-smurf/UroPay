@@ -226,6 +226,18 @@ impl ChainClient {
     /// [`Error::RpcRejected`] with scrubbed detail when the call reverts (the node returns
     /// an error for a reverted `eth_call`), plus the transport errors of
     /// [`ChainClient::connect`].
+    /// `eth_getCode`, used to prove a token address is a contract.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RpcUnavailable`] / [`Error::RpcRejected`] / [`Error::RpcMalformed`].
+    pub async fn code_at(&self, address: Address) -> Result<Vec<u8>> {
+        let result = self
+            .call("eth_getCode", json!([address.to_checksum(None), "latest"]))
+            .await?;
+        decode_hex_data(text_of(&result)?)
+    }
+
     pub async fn eth_call(
         &self,
         from: Option<Address>,

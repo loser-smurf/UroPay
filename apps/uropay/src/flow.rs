@@ -127,11 +127,11 @@ impl Drop for WalletLock {
 ///
 /// Anything else — an empty line, `no`, EOF — is a cancellation. There is no "yes by
 /// default" and no timeout that answers yes.
-fn present_and_confirm(lines: &[String]) -> Result<()> {
+fn present_and_confirm(lines: &[String], locale: uropay_core::Locale) -> Result<()> {
     for line in lines {
         println!("{line}");
     }
-    print!("\nType \"{CONFIRM_WORD}\" to authorize; anything else cancels: ");
+    print!("\n{}", crate::i18n::labels(locale).confirm_prompt);
     std::io::stdout()
         .flush()
         .map_err(|source| Error::StateWrite {
@@ -346,9 +346,9 @@ pub async fn send_transfer(
     let policy = Policy::new(config.limits);
     policy.evaluate(&transfer_facts(&plan, &holdings, usd), limits.load(now)?)?;
 
-    let mut card = transfer_card(&plan, usd);
-    card.push("Checks:    policy passed (network, limits, balances, gas)".to_owned());
-    present_and_confirm(&card)?;
+    let mut card = transfer_card(&plan, usd, config.locale);
+    card.push(crate::i18n::labels(config.locale).checks_passed.to_owned());
+    present_and_confirm(&card, config.locale)?;
 
     let _lock = WalletLock::acquire(&data_dir)?;
 
@@ -427,22 +427,24 @@ fn transfer_facts(plan: &TransferPlan, holdings: &Holdings, usd: UsdCents) -> Po
     }
 }
 
-fn transfer_card(plan: &TransferPlan, usd: UsdCents) -> Vec<String> {
+fn transfer_card(plan: &TransferPlan, usd: UsdCents, locale: uropay_core::Locale) -> Vec<String> {
+    let labels = crate::i18n::labels(locale);
     vec![
-        "Operation: transfer".to_owned(),
-        format!("From:      {}", plan.sender()),
-        format!("To:        {}", plan.recipient()),
-        format!("Amount:    {}", plan.amount()),
-        format!("Value:     {usd}"),
+        labels.operation_transfer.to_owned(),
+        format!("{}{}", labels.from, plan.sender()),
+        format!("{}{}", labels.to, plan.recipient()),
+        format!("{}{}", labels.amount, plan.amount()),
+        format!("{}{usd}", labels.value),
         format!(
-            "Fee cap:   {} (gas limit {})",
+            "{}{} (gas limit {})",
+            labels.fee_cap,
             TokenAmount::from_base_units(Token::Eth, plan.fee_ceiling()),
             plan.gas_limit()
         ),
-        format!("Nonce:     {}", plan.nonce()),
-        format!("Plan ID:   {}", plan.id()),
-        format!("Expires:   unix {}", plan.expires_at_unix()),
-        format!("Network:   {}", plan.chain()),
+        format!("{}{}", labels.nonce, plan.nonce()),
+        format!("{}{}", labels.plan_id, plan.id()),
+        format!("{}unix {}", labels.expires, plan.expires_at_unix()),
+        format!("{}{}", labels.network, plan.chain()),
     ]
 }
 
@@ -553,9 +555,9 @@ pub async fn send_swap(config: &Config, amount: &str, from: &str, to: &str) -> R
     policy.evaluate(&swap_facts(&plan, &holdings, usd), limits.load(now)?)?;
 
     let simulation = simulate(&network, &plan).await?;
-    let mut card = swap_card(&plan, &quote, usd, &simulation);
-    card.push("Checks:    policy passed (network, limits, balances, gas)".to_owned());
-    present_and_confirm(&card)?;
+    let mut card = swap_card(&plan, &quote, usd, &simulation, config.locale);
+    card.push(crate::i18n::labels(config.locale).checks_passed.to_owned());
+    present_and_confirm(&card, config.locale)?;
 
     let _lock = WalletLock::acquire(&data_dir)?;
 
@@ -687,35 +689,43 @@ fn swap_card(
     quote: &Quote,
     usd: UsdCents,
     simulation: &Simulation,
+    locale: uropay_core::Locale,
 ) -> Vec<String> {
+    let labels = crate::i18n::labels(locale);
     let mut lines = vec![
-        "Operation: swap".to_owned(),
-        format!("From:      {}", plan.sender()),
-        format!("Sell:      {}", plan.amount_in()),
-        format!("For:       {}", quote.amount_out()),
-        format!("Minimum:   {}", plan.amount_out_min()),
-        format!("Value:     {usd}"),
+        labels.operation_swap.to_owned(),
+        format!("{}{}", labels.from, plan.sender()),
+        format!("{}{}", labels.sell, plan.amount_in()),
+        format!("{}{}", labels.buy, quote.amount_out()),
+        format!("{}{}", labels.minimum, plan.amount_out_min()),
+        format!("{}{usd}", labels.value),
         format!(
-            "Fee cap:   {} (gas limit {})",
+            "{}{} (gas limit {})",
+            labels.fee_cap,
             TokenAmount::from_base_units(Token::Eth, plan.fee_ceiling()),
             plan.gas_limit()
         ),
-        format!("Pool:      {} (fee tier {})", plan.pool(), plan.fee_tier()),
-        format!("Router:    {}", plan.router()),
-        format!("Nonce:     {}", plan.nonce()),
-        format!("Plan ID:   {}", plan.id()),
-        format!("Expires:   unix {}", plan.expires_at_unix()),
-        format!("Network:   {}", plan.chain()),
+        format!(
+            "{}{} (fee tier {})",
+            labels.pool,
+            plan.pool(),
+            plan.fee_tier()
+        ),
+        format!("{}{}", labels.router, plan.router()),
+        format!("{}{}", labels.nonce, plan.nonce()),
+        format!("{}{}", labels.plan_id, plan.id()),
+        format!("{}unix {}", labels.expires, plan.expires_at_unix()),
+        format!("{}{}", labels.network, plan.chain()),
     ];
 
     match simulation {
         Simulation::Ready { gas_estimate } => {
-            lines.push(format!("Simulation: ok, gas estimate {gas_estimate}"));
+            lines.push(format!("{}{gas_estimate}", labels.simulation_ok));
         }
         Simulation::ApproveRequired { allowance, .. } => {
             lines.push(format!(
-                "Simulation: approve required first (allowance {allowance}); the swap \
-                 itself will be simulated after the approve lands"
+                "{}{allowance}); the swap itself will be simulated after the approve lands",
+                labels.simulation_approve
             ));
         }
     }

@@ -88,6 +88,8 @@ pub enum Intent {
     Transfer(TransferIntent),
     /// Swap tokens.
     Swap(SwapIntent),
+    /// Show the cached portfolio; no arguments and no transaction.
+    Balance,
 }
 
 impl Intent {
@@ -124,10 +126,16 @@ impl Intent {
         match action {
             "transfer" => parse_transfer(&map),
             "swap" => parse_swap(&map),
-            "portfolio" => Err(invalid("`portfolio` is not supported yet")),
+            "balance" => parse_balance(&map),
+            "portfolio" => Err(invalid("`portfolio` is not supported yet; say `balance`")),
             _ => Err(invalid("unknown action")),
         }
     }
+}
+
+fn parse_balance(map: &Map<String, Value>) -> Result<Intent> {
+    expect_keys(map, &["action"], &["action"])?;
+    Ok(Intent::Balance)
 }
 
 fn parse_transfer(map: &Map<String, Value>) -> Result<Intent> {
@@ -332,7 +340,7 @@ mod tests {
                 assert_eq!(transfer.amount.base_units(), U256::from(10_000_000u64));
                 assert!(matches!(transfer.recipient, RecipientRef::Address(_)));
             }
-            Intent::Swap(_) => panic!("wrong action"),
+            Intent::Swap(_) | Intent::Balance => panic!("wrong action"),
         }
     }
 
@@ -347,7 +355,7 @@ mod tests {
                     RecipientRef::Contact("Мария".to_string())
                 );
             }
-            Intent::Swap(_) => panic!("wrong action"),
+            Intent::Swap(_) | Intent::Balance => panic!("wrong action"),
         }
 
         let intent = Intent::from_model_json(&transfer("pay.eth", "USDC", "1")).expect("valid");
@@ -355,7 +363,7 @@ mod tests {
             Intent::Transfer(transfer) => {
                 assert_eq!(transfer.recipient, RecipientRef::Ens("pay.eth".to_string()));
             }
-            Intent::Swap(_) => panic!("wrong action"),
+            Intent::Swap(_) | Intent::Balance => panic!("wrong action"),
         }
     }
 
@@ -370,7 +378,25 @@ mod tests {
                 );
                 assert_eq!(swap.slippage_bps, DEFAULT_SLIPPAGE_BPS);
             }
-            Intent::Transfer(_) => panic!("wrong action"),
+            Intent::Transfer(_) | Intent::Balance => panic!("wrong action"),
+        }
+    }
+
+    #[test]
+    fn a_balance_command_has_no_arguments() {
+        let intent = Intent::from_model_json(r#"{"action":"balance"}"#).expect("valid");
+        assert_eq!(intent, Intent::Balance);
+
+        for raw in [
+            r#"{"action":"balance","recipient":"Мария"}"#,
+            r#"{"action":"balance","token":"USDC"}"#,
+            r#"{"action":"balance","amount":"1"}"#,
+        ] {
+            assert_eq!(
+                Intent::from_model_json(raw).unwrap_err().kind(),
+                ErrorKind::Security,
+                "{raw}"
+            );
         }
     }
 
@@ -488,7 +514,7 @@ mod tests {
             Ok(Intent::Transfer(transfer)) => {
                 assert!(matches!(transfer.recipient, RecipientRef::Contact(_)));
             }
-            Ok(Intent::Swap(_)) => panic!("wrong action"),
+            Ok(Intent::Swap(_) | Intent::Balance) => panic!("wrong action"),
             Err(error) => assert_eq!(error.kind(), ErrorKind::Security),
         }
 
@@ -542,7 +568,7 @@ mod tests {
             Intent::Transfer(transfer) => {
                 assert_eq!(transfer.recipient.to_string(), ADDRESS);
             }
-            Intent::Swap(_) => panic!("wrong action"),
+            Intent::Swap(_) | Intent::Balance => panic!("wrong action"),
         }
     }
 }

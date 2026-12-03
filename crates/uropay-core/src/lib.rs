@@ -10,6 +10,7 @@
 pub mod address;
 pub mod chain;
 pub mod config;
+pub mod custom;
 pub mod error;
 pub mod money;
 pub mod op;
@@ -21,6 +22,7 @@ pub mod token;
 pub use address::{Address, Recipient};
 pub use chain::ChainId;
 pub use config::{Config, Limits, Locale};
+pub use custom::{CustomToken, Risk};
 pub use error::{Error, ErrorKind, Result};
 pub use money::{TokenAmount, UsdCents};
 pub use op::{Action, OperationId, SwapAction, TransferAction, MAX_SLIPPAGE_BPS};

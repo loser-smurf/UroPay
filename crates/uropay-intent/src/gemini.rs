@@ -40,7 +40,8 @@ const PROMPT: &str = "You turn one spoken command into one JSON object. \
 The speaker may use Russian or English. Transcribe only that single command. \
 If the speaker says a recipient name, echo the name exactly; never invent, resolve or \
 complete an address, and never output anything but JSON. \
-Actions are exactly: transfer, swap. For transfer output action, recipient, token, amount. \
+Actions are exactly: transfer, swap, balance. For transfer output action, recipient, token, amount. \
+For balance output only action. \
 For swap output action, token_in, token_out, amount_in and optionally slippage_bps. \
 Tokens are ETH or USDC. Amounts are decimal strings like \"10\" or \"0.05\". \
 If the command is unclear, unsupported or mentions anything else, output \
@@ -254,7 +255,7 @@ fn schema() -> Value {
     json!({
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "enum": ["transfer", "swap", "unsupported"]},
+            "action": {"type": "STRING", "enum": ["transfer", "swap", "balance", "unsupported"]},
             "recipient": {"type": "STRING"},
             "token": {"type": "STRING", "enum": ["ETH", "USDC", "eth", "usdc"]},
             "amount": {"type": "STRING"},
@@ -368,7 +369,7 @@ mod tests {
         for forbidden in [
             "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
             "Мария",
-            "balance",
+            "balance:",
             "nonce",
             "com.uropay",
             "https://ethereum-sepolia",

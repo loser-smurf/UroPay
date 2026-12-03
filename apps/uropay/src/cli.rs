@@ -61,6 +61,12 @@ pub enum Command {
     App(AppArgs),
     /// Shows and updates the wallet, Gemini and limits settings.
     Settings(SettingsArgs),
+    /// Shows the cached ETH/USDC portfolio; `--refresh` updates it in the background.
+    Portfolio(PortfolioArgs),
+    /// Imports a wallet from a BIP-39 phrase. The phrase is read from stdin and not stored.
+    Wallet(WalletArgs),
+    /// Lists, adds and removes custom tokens. Adding verifies the contract on Sepolia.
+    Tokens(TokensArgs),
 }
 
 /// Arguments of `uropay send`.
@@ -123,10 +129,25 @@ pub struct ContactsArgs {
     /// Print every entry.
     #[arg(long)]
     pub list: bool,
+    /// Change the address of an existing contact.
+    #[arg(long)]
+    pub edit: Option<String>,
+    /// Rename an existing contact.
+    #[arg(long)]
+    pub rename: Option<String>,
+    /// New name for `--rename`.
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Remove a contact by name.
+    #[arg(long)]
+    pub remove: Option<String>,
+    /// Import names and Ethereum addresses from macOS Contacts (Automation permission).
+    #[arg(long)]
+    pub import_macos: bool,
 }
 
 /// Arguments of `uropay voice`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct VoiceArgs {
     /// List input devices and exit.
     #[arg(long)]
@@ -183,6 +204,57 @@ pub struct SettingsArgs {
     /// Set the interface language: `en` or `ru`.
     #[arg(long)]
     pub locale: Option<String>,
+    /// Preferred microphone name (case-insensitive substring).
+    #[arg(long)]
+    pub voice_device: Option<String>,
+    /// Forget the preferred microphone.
+    #[arg(long, conflicts_with = "voice_device")]
+    pub clear_voice_device: bool,
+    /// Speak short statuses aloud: `on` or `off`. Never amounts or addresses.
+    #[arg(long)]
+    pub voice_responses: Option<String>,
+    /// Lower the system volume while recording: `on` or `off`.
+    #[arg(long)]
+    pub sound_ducking: Option<String>,
+}
+
+/// Arguments of `uropay portfolio`.
+#[derive(Debug, Args)]
+pub struct PortfolioArgs {
+    /// Refresh from Sepolia. The cached value stays on screen while the refresh runs.
+    #[arg(long)]
+    pub refresh: bool,
+    /// Cache file to use instead of the default next to the config.
+    #[arg(long)]
+    pub cache: Option<String>,
+}
+
+/// Arguments of `uropay wallet`.
+#[derive(Debug, Args)]
+pub struct WalletArgs {
+    /// Import a wallet from a BIP-39 mnemonic read from stdin.
+    #[arg(long)]
+    pub import_mnemonic: bool,
+    /// BIP-32 derivation path; default is the usual Ethereum account.
+    #[arg(long, default_value = uropay_signer::ETH_DERIVATION_PATH)]
+    pub derivation_path: String,
+}
+
+/// Arguments of `uropay tokens`.
+#[derive(Debug, Args)]
+pub struct TokensArgs {
+    /// Contract address to add. It is checked on Sepolia before anything is stored.
+    #[arg(long)]
+    pub add: Option<String>,
+    /// Contract address to remove.
+    #[arg(long, conflicts_with = "add")]
+    pub remove: Option<String>,
+    /// Print the built-in and stored tokens.
+    #[arg(long)]
+    pub list: bool,
+    /// Token file to use instead of the default next to the config.
+    #[arg(long)]
+    pub file: Option<String>,
 }
 
 /// Arguments of `uropay quote`.

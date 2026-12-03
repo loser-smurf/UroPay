@@ -255,6 +255,13 @@ impl Drop for Listener {
 }
 
 /// Records exactly one command, or explains why there is none.
+fn resolved(args: &VoiceArgs, config: &Config) -> VoiceArgs {
+    VoiceArgs {
+        device: args.device.clone().or_else(|| config.voice_device.clone()),
+        ..args.clone()
+    }
+}
+
 fn record_command(args: &VoiceArgs) -> Result<Recording> {
     install_cancel_handler()?;
     let mut listener = Listener::spawn(args)?;
@@ -293,7 +300,11 @@ fn record_only(args: &VoiceArgs) -> Result<()> {
 /// [`Error::VoiceNoSpeech`] / [`Error::VoiceCancelled`] when there is no command,
 /// [`Error::VoiceUnavailable`] when the listener cannot run, plus Gemini and strict-intent
 /// errors. Never signs or sends.
-pub async fn capture_intent(model: &str, device: Option<&str>) -> Result<uropay_intent::Intent> {
+pub async fn capture_intent(
+    config: &Config,
+    model: &str,
+    device: Option<&str>,
+) -> Result<uropay_intent::Intent> {
     let args = VoiceArgs {
         list_devices: false,
         device: device.map(ToOwned::to_owned),
@@ -301,7 +312,9 @@ pub async fn capture_intent(model: &str, device: Option<&str>) -> Result<uropay_
         record_only: false,
         contacts: None,
     };
+    let duck = crate::sound::duck(config);
     let recording = record_command(&args)?;
+    drop(duck);
 
     let wav = Zeroizing::new(wav_16k_mono(&recording.samples, recording.sample_rate));
     let key = MacKeychain::new().load(Item::GEMINI_KEY)?;
@@ -334,10 +347,11 @@ pub async fn run(config: &Config, args: &VoiceArgs) -> Result<()> {
     }
 
     if args.record_only {
-        return record_only(args);
+        return record_only(&resolved(args, config));
     }
 
-    let intent = capture_intent(&args.model, args.device.as_deref()).await?;
+    let device = args.device.as_deref().or(config.voice_device.as_deref());
+    let intent = capture_intent(config, &args.model, device).await?;
     let intent_args = IntentArgs {
         audio: None,
         response: None,

@@ -21,6 +21,7 @@ uropay-uniswap.workspace = true
 uropay-policy.workspace = true
 uropay-intent.workspace = true
 uropay-voice.workspace = true
+uropay-portfolio.workspace = true
 alloy-primitives.workspace = true
 
 clap.workspace = true
@@ -29,6 +30,7 @@ tracing-subscriber.workspace = true
 tokio.workspace = true
 fs2.workspace = true
 zeroize.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 ctrlc = "3.4"
 

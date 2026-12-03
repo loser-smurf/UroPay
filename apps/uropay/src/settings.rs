@@ -50,14 +50,53 @@ pub fn run(_config: &Config, args: &SettingsArgs) -> Result<()> {
         config.locale = parse_locale(locale)?;
         changed = true;
     }
+    if let Some(device) = &args.voice_device {
+        let device = device.trim();
+        if device.is_empty() || device.len() > 128 || device.chars().any(char::is_control) {
+            return Err(Error::SettingInvalid {
+                reason: "the microphone name is empty or too long",
+            });
+        }
+        config.voice_device = Some(device.to_owned());
+        changed = true;
+    }
+    if args.clear_voice_device {
+        config.voice_device = None;
+        changed = true;
+    }
+    if let Some(flag) = &args.voice_responses {
+        config.voice_responses = parse_on_off(flag)?;
+        changed = true;
+    }
+    if let Some(flag) = &args.sound_ducking {
+        config.sound_ducking = parse_on_off(flag)?;
+        changed = true;
+    }
 
     if changed {
         config.save(&path)?;
-        println!("Settings saved.");
+        println!(
+            "{}",
+            if config.locale == Locale::Ru {
+                "Настройки сохранены."
+            } else {
+                "Settings saved."
+            }
+        );
     }
 
     print_settings(&config);
     Ok(())
+}
+
+fn parse_on_off(text: &str) -> Result<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => Ok(true),
+        "off" | "false" | "no" => Ok(false),
+        _ => Err(Error::SettingInvalid {
+            reason: "expected `on` or `off`",
+        }),
+    }
 }
 
 fn parse_locale(text: &str) -> Result<Locale> {
@@ -71,45 +110,146 @@ fn parse_locale(text: &str) -> Result<Locale> {
 }
 
 fn print_settings(config: &Config) {
-    println!("Network:   {}", config.chain);
-    println!("Locale:    {:?}", config.locale);
-    println!("Slippage:  {} bps", config.slippage_bps);
+    let ru = config.locale == Locale::Ru;
     println!(
-        "Limits:    per payment {} / per day {}",
-        config.limits.per_payment, config.limits.daily
+        "{} {}",
+        if ru { "Сеть:      " } else { "Network:   " },
+        config.chain
     );
+    println!(
+        "{} {:?}",
+        if ru { "Язык:      " } else { "Locale:    " },
+        config.locale
+    );
+    println!(
+        "{}{} bps",
+        if ru {
+            "Проскальзывание: "
+        } else {
+            "Slippage:  "
+        },
+        config.slippage_bps
+    );
+    if ru {
+        println!(
+            "Лимиты:    за платёж {} / в сутки {}",
+            config.limits.per_payment, config.limits.daily
+        );
+    } else {
+        println!(
+            "Limits:    per payment {} / per day {}",
+            config.limits.per_payment, config.limits.daily
+        );
+    }
     // Never the endpoint itself: it may carry a key in the path.
     println!(
         "RPC:       {}",
-        if config.rpc_url.is_some() {
-            "configured"
+        match (config.rpc_url.is_some(), ru) {
+            (true, true) => "настроен",
+            (true, false) => "configured",
+            (false, true) => "не настроен",
+            (false, false) => "not configured",
+        }
+    );
+    println!(
+        "{}{}",
+        if ru {
+            "Микрофон:  "
         } else {
-            "not configured"
+            "Microphone: "
+        },
+        config.voice_device.as_deref().unwrap_or(if ru {
+            "по умолчанию"
+        } else {
+            "default"
+        })
+    );
+    println!(
+        "{}{}",
+        if ru {
+            "Голосовые ответы: "
+        } else {
+            "Voice answers: "
+        },
+        match (config.voice_responses, ru) {
+            (true, true) => "вкл",
+            (true, false) => "on",
+            (false, true) => "выкл",
+            (false, false) => "off",
+        }
+    );
+    println!(
+        "{}{}",
+        if ru {
+            "Приглушение звука: "
+        } else {
+            "Sound ducking: "
+        },
+        match (config.sound_ducking, ru) {
+            (true, true) => "вкл",
+            (true, false) => "on",
+            (false, true) => "выкл",
+            (false, false) => "off",
         }
     );
 
     match StateFile::default_path().and_then(|state| state.address()) {
-        Ok(address) => println!("Wallet:    {address}"),
-        Err(_) => println!("Wallet:    not imported"),
+        Ok(address) => println!(
+            "{}{address}",
+            if ru {
+                "Кошелёк:   "
+            } else {
+                "Wallet:    "
+            }
+        ),
+        Err(_) => println!(
+            "{}",
+            if ru {
+                "Кошелёк:   не импортирован"
+            } else {
+                "Wallet:    not imported"
+            }
+        ),
     }
 
     // `exists` does not read the key and raises no prompt.
     let keychain = MacKeychain::new();
     let wallet = keychain.exists(Item::WALLET).unwrap_or(false);
     let gemini = keychain.exists(Item::GEMINI_KEY).unwrap_or(false);
-    println!(
-        "Keychain:  wallet {}, Gemini {}",
-        if wallet { "present" } else { "missing" },
-        if gemini { "present" } else { "missing" }
-    );
+    if ru {
+        println!(
+            "Keychain:  кошелёк {}, Gemini {}",
+            if wallet { "есть" } else { "нет" },
+            if gemini { "есть" } else { "нет" }
+        );
+    } else {
+        println!(
+            "Keychain:  wallet {}, Gemini {}",
+            if wallet { "present" } else { "missing" },
+            if gemini { "present" } else { "missing" }
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-    use super::parse_locale;
+    use super::{parse_locale, parse_on_off};
     use uropay_core::Locale;
+
+    #[test]
+    fn on_off_is_parsed_strictly() {
+        for on in ["on", "ON", "true", " yes "] {
+            assert!(parse_on_off(on).expect("on"));
+        }
+        for off in ["off", "False", "no"] {
+            assert!(!parse_on_off(off).expect("off"));
+        }
+        for bad in ["", "1", "enable", "off please"] {
+            assert!(parse_on_off(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn locale_is_parsed_strictly() {

@@ -13,12 +13,14 @@
 pub mod key;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod mnemonic;
 pub mod state;
 pub mod store;
 pub mod tx;
 pub mod wallet;
 
 pub use key::{WalletKey, PRIVATE_KEY_HEX_LEN, PRIVATE_KEY_LEN};
+pub use mnemonic::{derive as derive_mnemonic, ETH_DERIVATION_PATH};
 pub use state::{StateFile, WalletState, WALLET_STATE_FILE, WALLET_STATE_VERSION};
 pub use store::{InMemoryStore, Item, KeychainStore, Method};
 pub use tx::{SignedTx, UnsignedTx, EIP1559_TYPE};

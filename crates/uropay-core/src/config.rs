@@ -88,6 +88,12 @@ pub struct Config {
     pub limits: Limits,
     /// RPC endpoint. `None` until the user configures one.
     pub rpc_url: Option<String>,
+    /// Preferred microphone name (case-insensitive substring). `None` means the default.
+    pub voice_device: Option<String>,
+    /// Whether UroPay speaks short statuses aloud. Never amounts and never addresses.
+    pub voice_responses: bool,
+    /// Whether system output volume is lowered while the microphone records.
+    pub sound_ducking: bool,
 }
 
 impl Default for Config {
@@ -98,6 +104,9 @@ impl Default for Config {
             slippage_bps: DEFAULT_SLIPPAGE_BPS,
             limits: Limits::default(),
             rpc_url: None,
+            voice_device: None,
+            voice_responses: true,
+            sound_ducking: true,
         }
     }
 }
@@ -278,6 +287,9 @@ struct WireConfig {
     slippage_bps: u16,
     limits: WireLimits,
     rpc_url: Option<String>,
+    voice_device: Option<String>,
+    voice_responses: bool,
+    sound_ducking: bool,
 }
 
 impl Default for WireConfig {
@@ -308,6 +320,9 @@ impl From<&Config> for WireConfig {
             slippage_bps: config.slippage_bps,
             limits: WireLimits::from(&config.limits),
             rpc_url: config.rpc_url.clone(),
+            voice_device: config.voice_device.clone(),
+            voice_responses: config.voice_responses,
+            sound_ducking: config.sound_ducking,
         }
     }
 }
@@ -341,6 +356,9 @@ impl TryFrom<WireConfig> for Config {
                 daily: UsdCents::from_cents(wire.limits.daily_cents),
             },
             rpc_url: wire.rpc_url,
+            voice_device: wire.voice_device,
+            voice_responses: wire.voice_responses,
+            sound_ducking: wire.sound_ducking,
         };
 
         config.validate()?;

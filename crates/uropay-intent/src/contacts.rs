@@ -158,6 +158,66 @@ impl Book {
         &self.contacts
     }
 
+    /// Replaces the address of exactly one contact.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ContactNotFound`] when nothing matches, [`Error::ContactAmbiguous`] when
+    /// more than one entry has the name, and [`Error::ContactsInvalid`] for an unusable
+    /// address.
+    pub fn set_address(&mut self, name: &str, address: &Recipient) -> Result<()> {
+        let index = self.unique_index(name)?;
+        self.contacts[index].address = address.to_string();
+        Ok(())
+    }
+
+    /// Renames exactly one contact, refusing a name that would collide.
+    ///
+    /// # Errors
+    ///
+    /// The lookup errors of [`Book::set_address`] plus [`Error::ContactsInvalid`] for an
+    /// unusable or already used name.
+    pub fn rename(&mut self, name: &str, new_name: &str) -> Result<()> {
+        let index = self.unique_index(name)?;
+        let new_name = new_name.trim();
+        validate_name(new_name)?;
+        if self.contacts.iter().enumerate().any(|(other, contact)| {
+            other != index && contact.name.trim().to_lowercase() == new_name.to_lowercase()
+        }) {
+            return Err(Error::ContactsInvalid {
+                reason: "a contact with that name already exists",
+            });
+        }
+        self.contacts[index].name = new_name.to_string();
+        Ok(())
+    }
+
+    /// Removes exactly one contact.
+    ///
+    /// # Errors
+    ///
+    /// The lookup errors of [`Book::set_address`].
+    pub fn remove(&mut self, name: &str) -> Result<Contact> {
+        let index = self.unique_index(name)?;
+        Ok(self.contacts.remove(index))
+    }
+
+    fn unique_index(&self, name: &str) -> Result<usize> {
+        let wanted = name.trim().to_lowercase();
+        let matches: Vec<usize> = self
+            .contacts
+            .iter()
+            .enumerate()
+            .filter(|(_, contact)| contact.name.trim().to_lowercase() == wanted)
+            .map(|(index, _)| index)
+            .collect();
+        match matches.as_slice() {
+            [] => Err(Error::ContactNotFound),
+            [index] => Ok(*index),
+            many => Err(Error::ContactAmbiguous { count: many.len() }),
+        }
+    }
+
     /// Adds an entry, refusing a name that would then be ambiguous.
     ///
     /// # Errors
@@ -166,20 +226,7 @@ impl Book {
     /// [`Error::ZeroRecipient`] for the zero address.
     pub fn add(&mut self, name: &str, address: &Recipient) -> Result<()> {
         let name = name.trim();
-        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-            return Err(Error::ContactsInvalid {
-                reason: "the contact name is empty or too long",
-            });
-        }
-        if name.chars().any(char::is_control)
-            || !name
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '.'))
-        {
-            return Err(Error::ContactsInvalid {
-                reason: "the contact name has unexpected characters",
-            });
-        }
+        validate_name(name)?;
         if self
             .contacts
             .iter()
@@ -216,6 +263,24 @@ impl Book {
         }
         Ok(())
     }
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return Err(Error::ContactsInvalid {
+            reason: "the contact name is empty or too long",
+        });
+    }
+    if name.chars().any(char::is_control)
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '.'))
+    {
+        return Err(Error::ContactsInvalid {
+            reason: "the contact name has unexpected characters",
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -311,6 +376,51 @@ mod tests {
                 "a broken book must not half-load"
             );
         }
+    }
+
+    #[test]
+    fn edit_rename_and_remove_touch_exactly_one_contact() {
+        let mut book = Book::default();
+        book.add("Мария", &address(ADDRESS)).expect("add");
+        book.add("Bob", &address(OTHER)).expect("add");
+
+        book.set_address("мария", &address(OTHER)).expect("edit");
+        assert_eq!(book.resolve("Мария").expect("resolve"), address(OTHER));
+        assert_eq!(book.resolve("Bob").expect("bob"), address(OTHER));
+
+        book.rename("Bob", "Алиса").expect("rename");
+        assert_eq!(book.resolve("Алиса").expect("renamed"), address(OTHER));
+        assert!(matches!(
+            book.resolve("Bob").unwrap_err(),
+            Error::ContactNotFound
+        ));
+
+        let removed = book.remove("АЛИСА").expect("remove");
+        assert_eq!(removed.name, "Алиса");
+        assert_eq!(book.contacts().len(), 1);
+
+        assert!(matches!(
+            book.remove("Алиса").unwrap_err(),
+            Error::ContactNotFound
+        ));
+        assert!(matches!(
+            book.set_address("Нет", &address(ADDRESS)).unwrap_err(),
+            Error::ContactNotFound
+        ));
+        // Renaming to the same name is a no-op, not an error.
+        book.rename("Мария", "Мария").expect("no-op rename");
+    }
+
+    #[test]
+    fn a_rename_cannot_collide_with_another_name() {
+        let mut book = Book::default();
+        book.add("Мария", &address(ADDRESS)).expect("add");
+        book.add("Bob", &address(OTHER)).expect("add");
+        assert!(matches!(
+            book.rename("Bob", "мария").unwrap_err(),
+            Error::ContactsInvalid { .. }
+        ));
+        assert_eq!(book.contacts().len(), 2);
     }
 
     #[test]

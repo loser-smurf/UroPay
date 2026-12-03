@@ -557,6 +557,13 @@ pub enum Error {
         reason: &'static str,
     },
 
+    /// Importing from macOS Contacts failed or is not permitted.
+    #[error("cannot import macOS Contacts: {reason}")]
+    ContactsImport {
+        /// What exactly went wrong, as a fixed phrase.
+        reason: &'static str,
+    },
+
     /// The local address book could not be read.
     #[error("cannot read the address book at {path}: {source}")]
     ContactsRead {
@@ -617,6 +624,187 @@ pub enum Error {
 }
 
 impl Error {
+    /// The message in the interface language.
+    ///
+    /// `En` is exactly [`Display`](std::fmt::Display); `Ru` translates the message without
+    /// changing what it says. Free-form technical details from the outside world stay in
+    /// their original text and remain scrubbed.
+    #[must_use]
+    pub fn localized(&self, locale: crate::config::Locale) -> String {
+        use crate::config::Locale;
+
+        if locale == Locale::En {
+            return self.to_string();
+        }
+
+        match self {
+            Self::UnsupportedNetwork { chain_id } => {
+                format!("неподдерживаемая сеть {chain_id}: UroPay работает только в Sepolia")
+            }
+            Self::InvalidAddress => "неверный адрес Ethereum".to_owned(),
+            Self::ZeroRecipient => "адрес получателя не может быть нулевым".to_owned(),
+            Self::ZeroSender => "адрес отправителя не может быть нулевым".to_owned(),
+            Self::ActionNotAllowed => "такое действие запрещено".to_owned(),
+            Self::ContractNotAllowed => "этот контракт не разрешён".to_owned(),
+            Self::PlanExpired => "срок действия плана истёк".to_owned(),
+            Self::PlanReplayed => "этот план уже использован".to_owned(),
+            Self::NonceChanged => "nonce изменился с момента плана".to_owned(),
+            Self::QuoteChanged => "котировка изменилась с момента плана".to_owned(),
+            Self::InvalidOperationId => "неверный идентификатор операции".to_owned(),
+            Self::InvalidPrivateKey => "неверный приватный ключ".to_owned(),
+            Self::KeyNotFound => "ключ кошелька не найден".to_owned(),
+            Self::KeyAlreadyExists => "ключ кошелька уже существует".to_owned(),
+            Self::AuthCancelled => "авторизация отменена; операция не выполнена".to_owned(),
+            Self::AuthUnavailable => "авторизация недоступна".to_owned(),
+            Self::ConfirmationRequired => "нужно подтверждение пользователя".to_owned(),
+            Self::KeychainFailed { detail } => format!("ошибка Keychain: {detail}"),
+            Self::AddressMismatch => "адрес не совпадает с ключом".to_owned(),
+            Self::InvalidAmount => "неверная сумма".to_owned(),
+            Self::TooManyDecimals { decimals } => {
+                format!("слишком много знаков после запятой: максимум {decimals}")
+            }
+            Self::ZeroAmount => "сумма не может быть нулевой".to_owned(),
+            Self::NotEnoughFunds { token } => format!("недостаточно {token} для перевода"),
+            Self::NotEnoughForGas => "недостаточно ETH для комиссии".to_owned(),
+            Self::FeeInconsistent => "комиссия несогласована".to_owned(),
+            Self::Overflow => "переполнение при расчёте".to_owned(),
+            Self::InsufficientAmount => "сумма слишком мала".to_owned(),
+            Self::TokenMismatch => "токен не совпадает".to_owned(),
+            Self::UnknownToken => "неизвестный токен".to_owned(),
+            Self::SameTokenSwap => "нельзя обменять токен сам на себя".to_owned(),
+            Self::SlippageZero => "проскальзывание не может быть нулевым".to_owned(),
+            Self::DeadlineExpired => "срок транзакции истёк".to_owned(),
+            Self::DeadlineTooFar { max_seconds } => {
+                format!("срок слишком далеко: максимум {max_seconds} секунд")
+            }
+            Self::UnsupportedFeeTier { fee } => format!("неподдерживаемый fee tier {fee}"),
+            Self::LimitExceededPayment => "платёж превышает лимит на операцию".to_owned(),
+            Self::LimitExceededDaily => "платёж превышает дневной лимит".to_owned(),
+            Self::BalanceChanged => "баланс изменился с момента плана".to_owned(),
+            Self::ValueBelowCent => "стоимость ниже одного цента".to_owned(),
+            Self::ReceiptReverted => "транзакция отменена сетью (revert)".to_owned(),
+            Self::PoolNotFound { fee } => format!("пул с fee tier {fee} не найден"),
+            Self::ZeroMinimumOut => "минимум на выходе не может быть нулевым".to_owned(),
+            Self::SlippageTooHigh { bps, max_bps } => {
+                format!("проскальзывание {bps} bps выше предела {max_bps} bps")
+            }
+            Self::LimitsInverted {
+                per_payment_cents,
+                daily_cents,
+            } => format!(
+                "дневной лимит {daily_cents} центов ниже разового {per_payment_cents} центов"
+            ),
+            Self::RpcNotConfigured => "RPC-эндпоинт не настроен".to_owned(),
+            Self::RpcUnavailable => "RPC-эндпоинт недоступен: узел не ответил".to_owned(),
+            Self::RpcRejected { code, detail } => {
+                format!("узел отклонил запрос (код {code}): {detail}")
+            }
+            Self::RpcMalformed { detail } => format!("некорректный ответ RPC: {detail}"),
+            Self::GeminiNotConfigured => "ключ Gemini API не найден в Keychain".to_owned(),
+            Self::GeminiUnavailable => "Gemini недоступен: запрос не завершился".to_owned(),
+            Self::GeminiRejected { code, detail } => {
+                format!("Gemini отклонил запрос (HTTP {code}): {detail}")
+            }
+            Self::GeminiMalformed { detail } => format!("некорректный ответ Gemini: {detail}"),
+            Self::VoiceNoSpeech => "речь не началась вовремя; запись не сделана".to_owned(),
+            Self::VoiceCancelled => "запись отменена; ничего не отправлено".to_owned(),
+            Self::VoiceUnavailable { reason } => format!("голосовой ввод недоступен: {reason}"),
+            Self::VoiceDeviceNotFound => "микрофон с таким именем не найден".to_owned(),
+            Self::IntentInvalid { reason } => format!("команда не распознана: {reason}"),
+            Self::ContactNotFound => "контакт с таким именем не найден".to_owned(),
+            Self::ContactAmbiguous { count } => {
+                format!("имя совпадает с {count} контактами; выберите один")
+            }
+            Self::AudioTooLarge { max_bytes } => {
+                format!("аудио больше предела {max_bytes} байт")
+            }
+            Self::EnsNotFound => "ENS-имя не разрешается в Sepolia".to_owned(),
+            Self::EnsChanged => {
+                "ENS-имя теперь указывает на другой адрес; нужно новое подтверждение".to_owned()
+            }
+            Self::LockUnavailable => "другая операция уже выполняется; повторите позже".to_owned(),
+            Self::ConfigHomeUnknown => "каталог конфигурации неизвестен: HOME не задан".to_owned(),
+            Self::ConfigPathInvalid => "неверный путь конфигурации".to_owned(),
+            Self::UnsupportedConfigVersion { found, supported } => {
+                format!("версия конфигурации {found} не поддерживается; нужна {supported}")
+            }
+            Self::InvalidRpcUrl => "неверный RPC URL: нужен https без учётных данных".to_owned(),
+            Self::ConfigRead { path, source } => {
+                format!(
+                    "не удалось прочитать конфигурацию {}: {source}",
+                    path.display()
+                )
+            }
+            Self::ConfigParse { path, source } => {
+                format!(
+                    "не удалось разобрать конфигурацию {}: {source}",
+                    path.display()
+                )
+            }
+            Self::ConfigEncode { path, source } => {
+                format!(
+                    "не удалось закодировать конфигурацию {}: {source}",
+                    path.display()
+                )
+            }
+            Self::ConfigWrite { path, source } => {
+                format!(
+                    "не удалось записать конфигурацию {}: {source}",
+                    path.display()
+                )
+            }
+            Self::ConfigPermissions { path, mode, source } => format!(
+                "не удалось ограничить права до {mode:o} на {}: {source}",
+                path.display()
+            ),
+            Self::StateRead { path, source } => {
+                format!(
+                    "не удалось прочитать состояние {}: {source}",
+                    path.display()
+                )
+            }
+            Self::StateParse { path, source } => {
+                format!(
+                    "не удалось разобрать состояние {}: {source}",
+                    path.display()
+                )
+            }
+            Self::StateWrite { path, source } => {
+                format!("не удалось записать состояние {}: {source}", path.display())
+            }
+            Self::StateInvalid { reason } => format!("некорректное состояние: {reason}"),
+            Self::ContactsImport { reason } => {
+                format!("не удалось импортировать macOS Contacts: {reason}")
+            }
+            Self::ContactsRead { path, source } => {
+                format!(
+                    "не удалось прочитать адресную книгу {}: {source}",
+                    path.display()
+                )
+            }
+            Self::ContactsParse { path, source } => {
+                format!(
+                    "не удалось разобрать адресную книгу {}: {source}",
+                    path.display()
+                )
+            }
+            Self::ContactsWrite { path, source } => {
+                format!(
+                    "не удалось записать адресную книгу {}: {source}",
+                    path.display()
+                )
+            }
+            Self::ContactsInvalid { reason } => format!("некорректная адресная книга: {reason}"),
+            Self::AudioRead { path, source } => {
+                format!("не удалось прочитать аудио {}: {source}", path.display())
+            }
+            Self::SettingInvalid { reason } => format!("неверная настройка: {reason}"),
+            Self::UnsupportedPlatform => {
+                "платформа не поддерживает приватные права на файлы".to_owned()
+            }
+        }
+    }
+
     /// The kind of failure, and therefore how to react to it.
     ///
     /// The `match` is exhaustive on purpose: adding a variant without classifying it
@@ -704,6 +892,7 @@ impl Error {
             | Self::VoiceUnavailable { .. }
             | Self::VoiceDeviceNotFound
             | Self::ContactsRead { .. }
+            | Self::ContactsImport { .. }
             | Self::ContactsParse { .. }
             | Self::ContactsWrite { .. }
             | Self::ContactsInvalid { .. }
@@ -760,6 +949,32 @@ mod tests {
             assert_eq!(error.exit_code(), 2);
             assert!(!error.is_retryable());
         }
+    }
+
+    #[test]
+    fn localized_messages_change_language_but_not_meaning() {
+        use crate::config::Locale;
+
+        let cases = [
+            Error::InvalidAddress,
+            Error::LimitExceededDaily,
+            Error::RpcUnavailable,
+            Error::VoiceNoSpeech,
+            Error::ContactNotFound,
+            Error::PlanReplayed,
+        ];
+        for error in cases {
+            let en = error.localized(Locale::En);
+            let ru = error.localized(Locale::Ru);
+            assert_eq!(en, error.to_string());
+            assert_ne!(en, ru, "{error}");
+            assert!(!ru.contains("0x"), "{ru}");
+            assert!(!ru.contains("\n"), "{ru}");
+        }
+        assert_eq!(
+            Error::InvalidAddress.localized(Locale::Ru),
+            "неверный адрес Ethereum"
+        );
     }
 
     #[test]
