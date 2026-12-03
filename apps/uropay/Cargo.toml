@@ -1,0 +1,21 @@
+[package]
+name = "uropay"
+description = "UroPay: local voice DeFi agent for macOS (Sepolia only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "uropay"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+uropay-core.workspace = true
+
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "uropay-core"
+description = "UroPay core: shared types, errors and invariants"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+alloy-primitives = "1.7"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,43 @@
+# Build artifacts
+/target
+**/*.rs.bk
+
+# Secrets — never commit these
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.seed
+secrets/
+credentials/
+
+# Voice data: raw audio and transcripts must not persist
+*.wav
+*.caf
+*.m4a
+*.mp3
+*.flac
+recordings/
+transcripts/
+
+# Local state: plans, limits, reserves, nonces, operation history
+*.sqlite
+*.sqlite3
+*.db
+state/
+data/
+
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Editors
+.idea/
+.vscode/*
+!.vscode/settings.json
+*.swp
