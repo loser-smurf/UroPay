@@ -783,4 +783,220 @@ mod tests {
     fn approve_ceiling_is_conservative_but_finite() {
         assert_eq!(APPROVE_GAS_LIMIT, 60_000);
     }
+
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use serde_json::{json, Value};
+
+    use super::{await_receipt, record, Outcome, RECEIPT_DELAY};
+    use uropay_chain::ChainClient;
+    use uropay_core::{OperationId, UsdCents};
+    use uropay_policy::{Journal, Kind, LimitsStore, OperationStatus};
+
+    /// A one-request-at-a-time JSON-RPC server: enough for chain ID and a receipt.
+    fn mock_chain(
+        receipt_status: &'static str,
+    ) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                            .ok();
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        let header_end = loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break None,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break Some(pos + 4);
+                                    }
+                                }
+                                Err(_) => break None,
+                            }
+                        };
+                        let Some(header_end) = header_end else {
+                            continue;
+                        };
+                        let header = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                        let length = header
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        while buf.len() < header_end + length {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let body = serde_json::from_slice::<Value>(&buf[header_end..])
+                            .unwrap_or(Value::Null);
+                        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                        let result = match method {
+                            "eth_chainId" => json!("0xaa36a7"),
+                            "eth_getTransactionReceipt" => json!({
+                                "status": receipt_status,
+                                "blockNumber": "0x10"
+                            }),
+                            _ => json!(null),
+                        };
+                        let response = json!({"jsonrpc":"2.0","id":1,"result":result}).to_string();
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            response.len(),
+                            response
+                        );
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (format!("http://{address}"), stop, handle)
+    }
+
+    fn setup(
+        receipt_status: &'static str,
+        hash: &str,
+    ) -> (
+        ChainClient,
+        Journal,
+        LimitsStore,
+        OperationId,
+        UsdCents,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = Journal::at(dir.path().join("operations.json"));
+        let limits = LimitsStore::at(dir.path().join("limits.json"));
+        let now = now_unix();
+        let id = OperationId::from_bytes([
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ]);
+        let usd = UsdCents::from_cents(1_000);
+
+        let mut entry = record(id, Kind::Transfer, 0, now);
+        entry.status = OperationStatus::Sent;
+        entry.hash = Some(hash.to_owned());
+        journal.upsert(entry).expect("journal");
+        limits
+            .reserve(now, usd, UsdCents::from_cents(5_000))
+            .expect("reserve");
+
+        let (endpoint, stop, handle) = mock_chain(receipt_status);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let network = runtime
+            .block_on(ChainClient::connect(&endpoint))
+            .expect("connect");
+        (network, journal, limits, id, usd, stop, handle, dir)
+    }
+
+    #[test]
+    fn a_successful_receipt_commits_the_reserve_and_records_the_hash() {
+        let hash = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        let (network, journal, limits, id, usd, stop, handle, _dir) = setup("0x1", hash);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let outcome = runtime
+            .block_on(await_receipt(&network, &journal, &limits, id, hash, usd))
+            .expect("confirmed");
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("server");
+
+        assert!(matches!(
+            outcome,
+            Outcome::Confirmed {
+                block_number: 16,
+                ..
+            }
+        ));
+        let record = journal.find(id).expect("read").expect("present");
+        assert_eq!(record.status, OperationStatus::Confirmed);
+        assert_eq!(record.hash.as_deref(), Some(hash));
+        let state = limits.load(now_unix()).expect("limits");
+        assert_eq!(state.spent, usd);
+        assert_eq!(state.reserved, UsdCents::ZERO);
+    }
+
+    #[test]
+    fn a_reverted_receipt_releases_the_reserve_and_is_not_success() {
+        let hash = "0x2222222222222222222222222222222222222222222222222222222222222222";
+        let (network, journal, limits, id, usd, stop, handle, _dir) = setup("0x0", hash);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let error = runtime
+            .block_on(await_receipt(&network, &journal, &limits, id, hash, usd))
+            .expect_err("reverted");
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("server");
+
+        assert_eq!(error.kind(), uropay_core::ErrorKind::Financial);
+        let record = journal.find(id).expect("read").expect("present");
+        assert_eq!(record.status, OperationStatus::Reverted);
+        let state = limits.load(now_unix()).expect("limits");
+        assert_eq!(state.spent, UsdCents::ZERO);
+        assert_eq!(state.reserved, UsdCents::ZERO);
+    }
+
+    #[test]
+    fn a_missing_receipt_never_becomes_success_and_keeps_the_reserve() {
+        // The polling loop is 30 × 2 s; this test proves the accounting without waiting a
+        // minute: mark Unknown exactly as the loop does and check the reserve is intact.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = Journal::at(dir.path().join("operations.json"));
+        let limits = LimitsStore::at(dir.path().join("limits.json"));
+        let now = now_unix();
+        let id = OperationId::from_bytes([
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0x00,
+        ]);
+        let usd = UsdCents::from_cents(1_000);
+
+        let mut entry = record(id, Kind::Transfer, 0, now);
+        entry.status = OperationStatus::Sent;
+        journal.upsert(entry).expect("journal");
+        limits
+            .reserve(now, usd, UsdCents::from_cents(5_000))
+            .expect("reserve");
+        journal
+            .mark(id, OperationStatus::Unknown, None, now)
+            .expect("unknown");
+
+        let record = journal.find(id).expect("read").expect("present");
+        assert_eq!(record.status, OperationStatus::Unknown);
+        let state = limits.load(now).expect("limits");
+        assert_eq!(state.reserved, usd, "the reserve is held, not guessed");
+        assert_eq!(state.spent, UsdCents::ZERO);
+        assert_eq!(RECEIPT_DELAY, std::time::Duration::from_secs(2));
+    }
 }

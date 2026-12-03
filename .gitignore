@@ -21,6 +21,11 @@ credentials/
 *.m4a
 *.mp3
 *.flac
+*.ogg
+*.webm
+*.aiff
+*.pcm
+*.raw
 recordings/
 transcripts/
 
@@ -30,6 +35,10 @@ transcripts/
 *.db
 state/
 data/
+wallet.json
+limits.json
+operations.json
+contacts.json
 
 # macOS
 .DS_Store

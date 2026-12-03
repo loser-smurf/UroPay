@@ -248,7 +248,7 @@ fn report(outcome: flow::Outcome) {
 
 fn print_summary(config: &Config) {
     println!(
-        "{} {} — bootstrap build.",
+        "{} {} — local voice DeFi agent. Sepolia only.",
         uropay_core::NAME,
         env!("CARGO_PKG_VERSION")
     );
@@ -267,8 +267,7 @@ fn print_summary(config: &Config) {
         }
     );
     println!(
-        "Read-only: `uropay check` verifies the endpoint, `uropay balance` reads balances, \
-         `uropay plan` builds a transfer plan, `uropay quote` prices a swap, `uropay send`/`swap`          execute after confirmation and Touch ID."
+        "Read-only: `check`, `balance`, `plan`, `quote`, `intent`, `contacts`, `settings`.\n\
+         Sending: `send`, `swap`, `voice` (plan only), `app` (card + Touch ID + receipt)."
     );
-    println!("Wallet, voice and transactions are not wired up yet.");
 }

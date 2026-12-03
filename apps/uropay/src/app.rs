@@ -43,7 +43,20 @@ pub async fn run(config: &Config, args: &AppArgs) -> Result<()> {
         "Слушаю… произнесите одну команду. Ctrl-C отменяет.",
     );
 
-    let intent = voice::capture_intent(&args.model, args.device.as_deref()).await?;
+    // A saved answer is the same strict path without the microphone and without Gemini:
+    // useful for a scripted demo and for checks on a machine with no microphone.
+    let intent = match &args.response {
+        Some(path) => {
+            let intent_args = crate::cli::IntentArgs {
+                audio: None,
+                response: Some(path.clone()),
+                model: args.model.clone(),
+                contacts: args.contacts.clone(),
+            };
+            intent::understand(&intent_args, &config::default_data_dir()?).await?
+        }
+        None => voice::capture_intent(&args.model, args.device.as_deref()).await?,
+    };
     let data_dir = config::default_data_dir()?;
     let book_path = args
         .contacts

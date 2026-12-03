@@ -52,6 +52,7 @@ cargo run -q -- voice --list-devices                 # микрофоны (бе�
 cargo run -q -- voice --record-only                  # одна команда с микрофона, без Gemini
 cargo run -q -- voice                                # команда → Gemini → проверенный план
 cargo run -q -- app                                  # слушает → карточка → yes → Touch ID → receipt
+cargo run -q -- app --response docs/demo/transfer-usdc.json   # то же без микрофона и Gemini
 cargo run -q -- settings                             # RPC, slippage, лимиты, locale, наличие ключей
 
 cargo fmt --all -- --check
@@ -200,6 +201,8 @@ slippage, дневной и разовый лимиты, локаль; про к
 
 Графическое окно, menu bar, глобальная `⌃⌥U`, единственный экземпляр процесса, i18n-иконки,
 installer и mock-состояния — P1 (7.2, 7.3, 7.9, 7.10) и не блокируют демо.
+
+Полный сценарий демо, негативные проверки и измерения — [docs/DEMO.md](docs/DEMO.md).
 
 ## Коды выхода
 

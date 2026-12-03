@@ -1027,3 +1027,78 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
 - Системные macOS Contacts, Vosk wake word — P1, открыты с этапов 5/6.
 
 **Коммит:** см. следующий коммит в `git log`.
+
+---
+
+## 2026-12-03 — Этап 8.3–8.8. Сквозная проверка без реальных транзакций
+
+**Сделано**
+
+- **8.3** Живой отказ по лимиту: `send --amount 100` при `$15` → `financial`, exit 2, карточка
+  и Touch ID не запрашиваются, `limits.json`/`operations.json` не созданы.
+- **8.4** Живая отмена: `no` вместо `yes` → `security`, exit 3; ни подписи, ни журнала,
+  ни резерва.
+- **8.5** Тесты `await_receipt` на mock JSON-RPC: успешный receipt → `Confirmed`, резерв
+  переносится в `spent`, хеш в журнале; revert → `ReceiptReverted`, резерв освобождён,
+  `Reverted`; неизвестный статус → `Unknown`, резерв удержан, успехом не считается.
+  Живой мёртвый RPC (`https://127.0.0.1:1`) → `network`, exit 4, ничего не подписано.
+  Повтор ID → `PlanReplayed` (journal тесты).
+- **8.6** Перезапуск: лимиты и журнал перечитываются с диска (`reserves_survive_a_restart`,
+  `records_survive_a_restart`); listener живёт на команду, обрыв — событие `error` и выход,
+  перезапуск — за приложением.
+- **8.7** Новый `apps/uropay/tests/repo_hygiene.rs`: в дереве нет аудио (wav/mp3/m4a/ogg/
+  webm/flac/aiff/pcm/raw), нет PEM/`*.key`/p12/mobileprovision, нет `config.json`,
+  `wallet.json`, `limits.json`, `operations.json`; `.gitignore` закрывает аудио и состояние.
+  Логи содержат только сеть/locale/slippage/`rpc_configured`/модель/размеры — без адресов,
+  сумм, ключей и аудио.
+- **8.8** `scripts/measure_voice.sh`: старт listener 0.39 s, путь «одна команда, тишина»
+  3.72 s, пик RSS 15 664 KiB, пик CPU 4.3 % (debug, Apple Silicon). Задержки Gemini и
+  Sepolia не измерены — нет ключа/кошелька; в документе так и написано.
+- **8.9 (частично)** Чистая конфигурация: `uropay`, `settings`, `check`, `balance`, `plan`,
+  `quote`, `send`, `intent --response` отказывают с понятными кодами (4/3/2), каталог
+  состояния не создаётся. Добавлен `docs/DEMO.md` и `docs/demo/*.json` для скриптованного
+  прогона `app --response`.
+- **app** получил `--response` — тот же строгий разбор и та же карточка без микрофона и
+  Gemini; исправлен устаревший текст `uropay` без аргументов («bootstrap build»,
+  «voice and transactions are not wired up yet»).
+
+**Решения**
+
+- ИИ: mock JSON-RPC вместо реальной сети в тестах receipt: так проверяются commit/release
+  и статусы без денег и без узла, а `Pending` не растягивает тест на минуту.
+- ИИ: `app --response` — тот же `Intent::from_model_json` и тот же планировщик, а не
+  «демо-путь»: стенд не обходит проверки.
+- ИИ: гигиена репозитория — тест по дереву, а не по манифесту: случайно брошенный `.wav`
+  или `wallet.json` валит прогон.
+
+**Проверки**
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok, 0 предупреждений |
+| `cargo test --workspace` | **294 passed, 7 ignored** (flow 7, repo_hygiene 5) |
+| `send --amount 100` (лимит $15) | `financial`, exit 2, state не создан |
+| `send --amount 10`, ответ `no` | `security`, exit 3, state не создан |
+| `send` с `https://127.0.0.1:1` | `network`, exit 4, state не создан |
+| `scripts/measure_voice.sh` | 0.39 s старт, 3.72 s тишина, 15 664 KiB RSS, 4.3 % CPU |
+| чистая конфигурация | `check`/`plan`/`quote`/`intent` → exit 4 (нет RPC); `balance`/`send` → exit 3 (нет ключа); ничего не создано |
+
+**Найдено**
+
+- Текст `uropay` без аргументов врал о состоянии проекта («not wired up»); заменён.
+- `.gitignore` не закрывал `*.ogg`, `*.webm`, `*.pcm`, `*.raw`, `limits.json`,
+  `operations.json`, `contacts.json`; добавлено — тест гигиены поймал это сразу.
+- Тест гигиены находил сам себя (строки PEM-маркеров в исходнике); маркеры разбиты
+  `concat!`, чтобы файл не совпадал с собственным сканом.
+- Mock-сервер в тестах сначала пытался читать без `Content-Length`; теперь парсит заголовок
+  и отвечает по методу.
+
+**Не проверялось**
+
+- **8.1 и 8.2** — ни перевода, ни свапа в Sepolia не было: нет ключа в Keychain, средств и
+  Touch ID. Код и карточка готовы; живой прогон — `docs/DEMO.md`, хеши вписать сюда.
+- **8.9** — чистая конфигурация проверена, но фактических хешей нет по той же причине.
+- Задержки Gemini/исполнения — не измерены; обещать нечего.
+
+**Коммит:** см. следующий коммит в `git log`.

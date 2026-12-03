@@ -157,6 +157,9 @@ pub struct AppArgs {
     /// Address book to use instead of the default next to the config.
     #[arg(long)]
     pub contacts: Option<String>,
+    /// A saved Gemini answer, for a scripted demo without microphone or network to Gemini.
+    #[arg(long)]
+    pub response: Option<String>,
 }
 
 /// Arguments of `uropay settings`.

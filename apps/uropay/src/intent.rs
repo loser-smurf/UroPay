@@ -78,7 +78,7 @@ fn mime_for(path: &Path) -> Result<&'static str> {
 }
 
 /// Understands one command. The Gemini key is read only when there is audio to send.
-async fn understand(args: &IntentArgs, data_dir: &Path) -> Result<Intent> {
+pub(crate) async fn understand(args: &IntentArgs, data_dir: &Path) -> Result<Intent> {
     if let Some(response) = &args.response {
         let bytes = std::fs::read(response).map_err(|source| Error::AudioRead {
             path: response.into(),
