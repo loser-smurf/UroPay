@@ -35,3 +35,4 @@
 | `0005-error-kinds.md` | Ошибки: четыре категории, `#[source]`, скраббинг внешнего текста |
 | `0006-keychain-integration.md` | Keychain: `security-framework` напрямую, а не `keyring` |
 | `0007-key-crate.md` | Ключ и вывод адреса: `k256` со своим `WalletKey`, а не `alloy-signer-local` |
+| `0008-policy-and-limits.md` | Policy Engine, резервы, оценка USD по QuoterV2, UTC-сутки, детерминированный ID |
