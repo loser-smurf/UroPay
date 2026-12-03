@@ -804,3 +804,89 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
 Хеши и номера блоков из `Confirmed` нужно прислать разработчику/вписать в этот журнал; после
 этого 4.4 и 4.11 можно отметить. До прогона оба пункта остаются открытыми: подписей и
 отправок не было.
+
+---
+
+## 2026-12-03 — Этап 5.1–5.9. AI Intent Engine и контакты
+
+**Сделано**
+
+- **5.1** Строгие `Intent`/`TransferIntent`/`SwapIntent` и `RecipientRef` в новом крейте
+  `crates/uropay-intent`; `Action` остаётся в `uropay-core`. `portfolio` распознаётся и
+  отклоняется как «not supported yet» — тип не притворяется готовым.
+- **5.2** `gemini::Client`: ключ приходит байтами из Keychain (`com.uropay.gemini`/`api-key`),
+  живёт в `Zeroizing`, в `Debug` — `<redacted>`, в логи попадают только модель и размер
+  аудио. Пропущенный/не-UTF-8 ключ — `GeminiNotConfigured`, ответ API — `GeminiRejected`
+  со скраббингом, обрыв — `GeminiUnavailable`.
+- **5.3** Тело запроса — ровно `contents[0].parts = [prompt, inline_data]` и
+  `generationConfig`: ни адресов, ни балансов, ни контактов, ни ключей, ни RPC-URL. Аудио
+  читается в `Zeroizing`, тело запроса — `Zeroizing`, расшифровка не сохраняется и не
+  печатается. Тест на тело перебирает запрещённые строки.
+- **5.4** `Intent::from_model_json`: один JSON объект; фиксированный набор ключей по
+  действию; обязательные поля; только строки (кроме `slippage_bps`); суммы — десятичные
+  строки без знака/экспоненты/запятой, в пределах decimals токена; ETH/USDC; EIP-55 и
+  ненулевой адрес; длины получателя/суммы/ответа. Лишнее поле, `null`, число, markdown,
+  хвостовой текст, `send`/`portfolio`/`unsupported` отклоняются.
+- **5.5/5.6** `contacts::Book`: `contacts.json` (`0600`, атомарная запись, версия 1, до 256
+  записей), регистронезависимое совпадение без учёта Unicode, `ContactAmbiguous { count }`
+  при двух совпадениях, `ContactNotFound` при нуле — адрес не угадывается. CLI
+  `uropay contacts --add/--list`.
+- **5.7** `uropay_chain::ens`: EIP-137 `namehash` (проверен векторами `eth` и `foo.eth`),
+  `registry.resolver` + `resolver.addr`, ASCII-метки без догадок, `EnsNotFound`; перед
+  подписью в `flow::send_transfer` имя перепроверяется под lock, расхождение — `EnsChanged`.
+- **5.8** `uropay intent` строит тот же `plan_transfer` или `quote` + `plan_swap` и печатает
+  `Planned, not signed`. Крейт `uropay-intent` не зависит от `signer`/`chain`/`uniswap`/
+  `policy` и не содержит `std::process`/`Command::new`/`eth_sendRawTransaction` — это
+  отдельный тест.
+- **5.9** Тесты RU/EN, ошибок распознавания, вредоносных ответов и prompt injection:
+  команда-инструкция в поле получателя остаётся контактом или отклоняется; второе действие
+  в лишнем поле отклоняет весь ответ; markdown вокруг JSON отклоняется; отмена/битый RPC
+  на этапе 4 не подписывают.
+
+**Решения**
+
+- ИИ: ручной строгий разбор вместо «serde как есть»: так лишнее поле и `null` не проходят
+  в типы, которые потом кто-то «поправит» (ADR 0009).
+- ИИ: `--response` как офлайн-вход: критерий этапа проверяется без Gemini-ключа и без сети
+  к модели, а живой `--audio` требует только ключ в Keychain.
+- ИИ: ENS-разрешение — удобство, не граница безопасности; адрес всё равно в карточке и
+  подтверждается; перепроверка под lock — против тихой переадресации.
+- Человек: системные macOS Contacts (P1) не подключались — минимальная книга закрывает
+  сценарий без разрешений TCC.
+
+**Проверки**
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok, 0 предупреждений |
+| `cargo test --workspace` | **268 passed, 7 ignored** (intent 26) |
+| `uropay intent --response good.json` (контакт Мария) | `Planned, not signed`, exit 0, план с ID/nonce/fee cap |
+| `uropay intent --response` с неизвестным контактом | `security`: no contact with that name, exit 3 |
+| `uropay intent --response` с лишним полем `command` | `security`: unknown field, exit 3 |
+| `uropay intent --response` с двумя «Мария» | `security`: matches 2 contacts, exit 3 |
+| `uropay intent --response` с `vitalik.eth` | живое ENS Sepolia → `0xd8dA…6045`, план, exit 0 |
+| `cargo test -p uropay-chain --test ens_live -- --ignored` | registry отвечает, `vitalik.eth` разрешён, `ens.eth`/`uropay.eth` — нет адреса |
+| `uropay contacts --list` | две записи, регистр сохранён |
+
+**Найдено**
+
+- `eq_ignore_ascii_case` не складывает регистр кириллицы: «Мария» и «мария» считались
+  разными. Заменено на `to_lowercase()`; тест на неоднозначность поймал это сразу.
+- `expect_keys` сначала требовал `slippage_bps` как обязательное поле, хотя по схеме оно
+  опционально. Разделены списки allowed/required.
+- Тест изоляции искал подстроку `sign` и падал на словах «signer» в документации крейта;
+  проверка сужена до реальных API (`fn sign`, `std::process`, …), а не до букв.
+- clippy: `Default` для `Book` выводится, `format!` без подстановок useless, `impl Future`
+  проще `async fn` — исправлено, не подавлено.
+
+**Не проверялось**
+
+- **Живой Gemini с аудио.** Нужен ключ в Keychain и микрофон/файл: `uropay intent --audio`.
+  Офлайн-путь `--response` проверен; в Gemini уходит только аудио — это тест тела запроса,
+  а не наблюдение за трафиком.
+- **macOS Contacts (P1).** Не подключены осознанно; книга `contacts.json`.
+- **`portfolio`.** Отклоняется как неподдерживаемое действие до реализации.
+- Реальный перевод/свап (4.11) по-прежнему за разработчиком.
+
+**Коммит:** см. следующий коммит в `git log`.

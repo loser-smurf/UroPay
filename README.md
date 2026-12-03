@@ -14,7 +14,7 @@ Touch ID → подпись локальным кошельком → транз
 
 | Готово | В работе | Не начато |
 |---|---|---|
-| Фундамент (типы, конфиг, ошибки, логирование, документация); импорт ключа в Keychain; публичный адрес и сверка; изоляция `signer`; `zeroize`; RPC-клиент Sepolia с проверкой chain ID, балансами, nonce и EIP-1559; планирование переводов USDC/ETH; котировки ETH/USDC через QuoterV2, план свапа SwapRouter02 и симуляция | Policy Engine и лимиты (этап 4) | Голос, UI, отправка транзакций |
+| Фундамент (типы, конфиг, ошибки, логирование, документация); импорт ключа в Keychain; публичный адрес и сверка; изоляция `signer`; `zeroize`; RPC-клиент Sepolia с проверкой chain ID, балансами, nonce и EIP-1559; планирование переводов USDC/ETH; котировки ETH/USDC через QuoterV2, план свапа SwapRouter02 и симуляция; Policy Engine, лимиты и резервы, журнал, EIP-1559-подпись, отправка и receipt; строгий Intent Engine, локальная адресная книга, ENS | Живой прогон Touch ID и реальных транзакций (4.4/4.11) | Голос, UI |
 
 Бинарник читает конфигурацию, умеет read-only команды (`check`, `balance`, `plan`, `quote`)
 и проводит реальные переводы и свапы через `send`/`swap` — только после карточки с
@@ -42,11 +42,17 @@ cargo run -q -- balance      # ETH/USDC балансы и nonce сохранён
 cargo run -q -- quote --amount 1   # котировка 1 ETH → USDC через QuoterV2
 
 cargo run -q -- send --to 0x… --amount 10          # перевод USDC: карточка → yes → Touch ID
+cargo run -q -- send --ens vitalik.eth --amount 10 # то же по ENS-имени, сверка перед подписью
 cargo run -q -- swap --amount 0.01                 # ETH → USDC: карточка → yes → Touch ID
+
+cargo run -q -- contacts --add Мария --address 0x…   # локальная адресная книга
+cargo run -q -- contacts --list
+cargo run -q -- intent --response answer.json        # офлайн: валидация ответа модели → план
+cargo run -q -- intent --audio command.wav           # Gemini видит только аудио одной команды
 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace       # 139 тестов, без сети и без Keychain
+cargo test --workspace       # 268 тестов, без сети и без Keychain
 cargo test -p uropay-signer --test keychain_live -- --ignored   # явно: реальный Keychain + Touch ID
 ```
 
@@ -111,6 +117,37 @@ uropay_signer::wallet::import(&store, &state, &key)?;   // ключ стирае
 `security add-generic-password` не подходит: без `SecAccessControl` macOS отдаст ключ без
 Touch ID, и пункт 4.4 не будет выполнен по-настоящему. Ключ никогда не попадает в аргументы
 CLI, переменные окружения, файлы и логи; в чат его присылать не нужно.
+
+## Голос в план
+
+`uropay intent` — единственный вход от модели. Поток односторонний:
+
+1. читается **одна** аудиокоманда (wav/mp3/m4a/ogg/webm, ≤ 8 MiB);
+2. в Gemini уходит только это аудио и фиксированная инструкция: ни ключей, ни адресов,
+   ни балансов, ни контактов, ни RPC-URL. Audio и расшифровка никуда не пишутся;
+3. ответ разбирает `uropay_intent::Intent::from_model_json` — вручную, без доверия:
+   только `transfer`/`swap`, только известные поля, только строковые десятичные суммы,
+   только ETH/USDC, известные длины и диапазоны; неизвестное действие, лишнее поле,
+   `null`, число вместо строки, markdown вокруг JSON и битый адрес отклоняются;
+4. получатель разрешается **локально**: адрес из команды (с EIP-55), запись в
+   `contacts.json` (совпадение без учёта регистра) или ENS в Sepolia. Несколько
+   совпадений → выбор, ни одного → отказ: адрес не угадывается;
+5. валидированное намерение идёт в тот же планировщик: `plan_transfer` или
+   `quote` + `plan_swap`. Модель не формирует calldata, не запускает shell и не вызывает
+   signer — у крейта `uropay-intent` нет зависимостей на `signer`, `chain`, `uniswap`
+   и `policy`, это проверяется тестом.
+
+Перед подписью ENS-имя перепроверяется под lock: смена адреса — `EnsChanged` и новое
+подтверждение, а не тихая переадресация. Простое разрешение ENS не считается выполнением
+условий ENS-номинации.
+
+```bash
+uropay intent --audio command.wav            # ключ Gemini читается из Keychain (Touch ID)
+uropay intent --response answer.json         # без сети и без ключа: проверка строгого разбора
+```
+
+Ключ Gemini: item `com.uropay.gemini` / `api-key` в Keychain, в аргументах, env, файлах и
+логах его нет. Без аудио и без сохранённого ответа команда отказывает, а не догадывается.
 
 ## Коды выхода
 
