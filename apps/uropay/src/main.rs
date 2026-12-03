@@ -1,7 +1,13 @@
 //! UroPay entry point.
 //!
-//! The binary stays thin: it sets up logging, parses arguments and hands control to
-//! the library. No signing, no network calls and no secrets live here.
+//! The binary stays thin: it sets up logging, parses arguments and hands control to the
+//! library. No signing and no secrets live here; the only network calls it makes go
+//! through the read-only [`uropay_chain`] client, and the only wallet data it reads is
+//! the public address from the state file.
+//!
+//! Nothing in this file can sign or send: `balance` and `check` are read-only, and the
+//! key stays behind [`uropay_signer`]'s interface. A future sending command must reuse
+//! the plan + Touch ID path, not add a shortcut here (см. `AGENTS.md`, раздел 3).
 //!
 //! Errors are reported by kind, with a stable exit code (see
 //! [`uropay_core::Error::exit_code`]) so a demo script or a menu-bar supervisor can
@@ -13,14 +19,29 @@ mod logging;
 use std::process::ExitCode;
 
 use clap::Parser;
+use uropay_chain::ChainClient;
 use uropay_core::config;
-use uropay_core::{Config, Error};
+use uropay_core::{Config, Error, Result};
+use uropay_signer::StateFile;
+
+use crate::cli::{Cli, Command};
 
 fn main() -> ExitCode {
-    let _cli = cli::Cli::parse();
+    let cli = Cli::parse();
     logging::init();
 
-    match run() {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("uropay: system error: cannot start the async runtime");
+            return ExitCode::from(1);
+        }
+    };
+
+    match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(
@@ -34,7 +55,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), Error> {
+async fn run(cli: Cli) -> Result<()> {
     let path = config::default_path()?;
     let config = Config::load_or_default(&path)?;
     tracing::debug!(path = %path.display(), "configuration file resolved");
@@ -49,6 +70,58 @@ fn run() -> Result<(), Error> {
         "configuration loaded"
     );
 
+    match cli.command {
+        None => {
+            print_summary(&config);
+            Ok(())
+        }
+        Some(Command::Check) => check(&config).await,
+        Some(Command::Balance) => balance(&config).await,
+    }
+}
+
+/// The endpoint, or a configuration error that says exactly what is missing.
+fn rpc_url(config: &Config) -> Result<&str> {
+    config.rpc_url.as_deref().ok_or(Error::RpcNotConfigured)
+}
+
+/// Connects and re-reads the chain ID, then prints the EIP-1559 fee parameters.
+async fn check(config: &Config) -> Result<()> {
+    let client = ChainClient::connect(rpc_url(config)?).await?;
+    println!(
+        "RPC reachable; chain id {} ({})",
+        client.chain().get(),
+        client.chain()
+    );
+
+    let fees = client.fees().await?;
+    println!("Base fee: {} wei", fees.base_fee_per_gas);
+    println!("Priority fee: {} wei", fees.max_priority_fee_per_gas);
+    println!("Max fee: {} wei", fees.max_fee_per_gas);
+
+    Ok(())
+}
+
+/// Reads the stored address (no key, no prompt) and prints balances and nonce.
+///
+/// A missing wallet is [`Error::KeyNotFound`], not an empty balance: "no wallet" and
+/// "zero on the wallet" must not look the same.
+async fn balance(config: &Config) -> Result<()> {
+    let state = StateFile::default_path()?;
+    let address = state.address()?;
+
+    let client = ChainClient::connect(rpc_url(config)?).await?;
+    let holdings = client.holdings(address).await?;
+
+    println!("Address: {address}");
+    println!("ETH: {}", holdings.eth);
+    println!("USDC: {}", holdings.usdc);
+    println!("Next nonce: {}", holdings.nonce);
+
+    Ok(())
+}
+
+fn print_summary(config: &Config) {
     println!(
         "{} {} — bootstrap build.",
         uropay_core::NAME,
@@ -68,7 +141,6 @@ fn run() -> Result<(), Error> {
             "not configured"
         }
     );
+    println!("Read-only: `uropay check` verifies the endpoint, `uropay balance` reads balances.");
     println!("Wallet, voice and transactions are not wired up yet.");
-
-    Ok(())
 }

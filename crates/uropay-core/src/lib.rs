@@ -14,6 +14,7 @@ pub mod error;
 pub mod money;
 pub mod op;
 pub mod redact;
+pub mod secure_fs;
 pub mod token;
 
 pub use address::{Address, Recipient};

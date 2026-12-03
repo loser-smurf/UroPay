@@ -15,7 +15,10 @@ workspace = true
 
 [dependencies]
 uropay-core.workspace = true
+uropay-signer.workspace = true
+uropay-chain.workspace = true
 
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tokio.workspace = true

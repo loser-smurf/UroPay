@@ -373,4 +373,35 @@ mod tests {
             Err(Error::Overflow)
         ));
     }
+
+    #[test]
+    fn base_units_take_alloy_u256_without_loss() {
+        // Граничные значения из 2.9: 0, 1 base unit, максимум 256 бит.
+        for raw in [U256::ZERO, U256::from(1u8), U256::MAX] {
+            let amount = TokenAmount::from_base_units(Token::Eth, raw);
+            assert_eq!(amount.base_units(), raw);
+        }
+
+        // 18 decimals: 1 ETH = 10^18 wei, точно, без float.
+        let one_eth = TokenAmount::parse(Token::Eth, "1").expect("valid");
+        assert_eq!(one_eth.base_units(), U256::from(10u8).pow(U256::from(18u8)));
+    }
+
+    #[test]
+    fn base_units_round_trip_through_the_abi_word() {
+        // ABI передаёт значение как 32 big-endian байта; проверка, что ни один бит не теряется.
+        for raw in [
+            U256::ZERO,
+            U256::from(1u8),
+            U256::from(1_000_000u64),
+            U256::from(10u8).pow(U256::from(18u8)),
+            U256::MAX,
+        ] {
+            let word: [u8; 32] = TokenAmount::from_base_units(Token::Usdc, raw)
+                .base_units()
+                .to_be_bytes::<32>();
+            assert_eq!(word.len(), 32, "one ABI word is 32 bytes");
+            assert_eq!(U256::from_be_bytes(word), raw);
+        }
+    }
 }

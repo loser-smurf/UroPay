@@ -1,10 +1,17 @@
 //! Command line surface of `uropay`.
 //!
-//! Only the bootstrap command exists so far. Run modes (`app`, `voice`,
-//! `settings`) arrive with the macOS shell and must all go through the same
-//! Touch ID authorization path.
+//! Two read-only commands exist so far, and neither of them can move funds:
+//!
+//! - [`Command::Check`] connects to the configured RPC endpoint and re-reads
+//!   `eth_chainId`, so a node that is not Sepolia stops the program before anything else;
+//! - [`Command::Balance`] prints the balances and nonce of the stored wallet.
+//!
+//! Both read only the public address from the state file: no key is loaded, no Touch ID
+//! prompt is raised, and there is no code path here that signs or sends. When sending
+//! arrives (stage 4.6) it must go through the same plan + Touch ID path as the app, never
+//! through an extra CLI shortcut.
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 /// UroPay command line.
 #[derive(Debug, Parser)]
@@ -15,4 +22,54 @@ use clap::Parser;
     long_about = "UroPay turns one spoken command into one reviewed transaction on Ethereum Sepolia.\n\
                   You speak, Gemini produces an intent, Rust validates it, you confirm with Touch ID."
 )]
-pub struct Cli {}
+pub struct Cli {
+    /// What to do. Without a command, `uropay` prints the loaded configuration.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+/// Read-only commands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Verifies that the RPC endpoint answers and that it is Ethereum Sepolia.
+    Check,
+    /// Prints ETH and USDC balances and the next nonce of the stored wallet.
+    ///
+    /// Reads the public address from the state file; the key is not touched.
+    Balance,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+    use clap::Parser as _;
+
+    use super::{Cli, Command};
+
+    #[test]
+    fn no_command_means_the_configuration_summary() {
+        let cli = Cli::try_parse_from(["uropay"]).expect("bare invocation");
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn check_and_balance_are_the_only_commands() {
+        let check = Cli::try_parse_from(["uropay", "check"]).expect("check");
+        assert!(matches!(check.command, Some(Command::Check)));
+
+        let balance = Cli::try_parse_from(["uropay", "balance"]).expect("balance");
+        assert!(matches!(balance.command, Some(Command::Balance)));
+    }
+
+    #[test]
+    fn a_command_that_could_sign_does_not_exist() {
+        // Страховка от «временной» команды, обходящей карточку и Touch ID.
+        for name in ["send", "swap", "sign", "transfer"] {
+            assert!(
+                Cli::try_parse_from(["uropay", name]).is_err(),
+                "{name} must not be a command"
+            );
+        }
+    }
+}

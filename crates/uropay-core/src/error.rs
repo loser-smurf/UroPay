@@ -96,6 +96,57 @@ pub enum Error {
     #[error("invalid operation id: expected 32 hex digits")]
     InvalidOperationId,
 
+    /// The private key is not 32 bytes of hex that form a valid secp256k1 scalar.
+    ///
+    /// The message never contains the key or its length in characters: a key is a
+    /// secret, and an error is a log line waiting to happen.
+    #[error("invalid private key: expected 32 bytes of hex forming a secp256k1 scalar in 1..n")]
+    InvalidPrivateKey,
+
+    /// No key is stored yet.
+    #[error("no wallet key is stored; import a key first")]
+    KeyNotFound,
+
+    /// A key is already stored.
+    ///
+    /// A second import must never overwrite the first silently: that would change which
+    /// funds the user controls without them asking for it.
+    #[error("a wallet key is already stored; delete it or confirm a replacement")]
+    KeyAlreadyExists,
+
+    /// The user cancelled or denied the system authorization prompt.
+    ///
+    /// Nothing was read, nothing was signed, nothing was spent.
+    #[error("authorization was cancelled; the operation was not performed")]
+    AuthCancelled,
+
+    /// The system does not allow an authorization prompt here (headless, SSH, no UI).
+    #[error("authorization prompt is not available in this session")]
+    AuthUnavailable,
+
+    /// A destructive wallet operation was requested without matching confirmation.
+    ///
+    /// The confirmation must name the same address the user was shown; anything else is a
+    /// stale or foreign confirmation and is refused.
+    #[error("confirmation does not match the wallet shown to the user; operation refused")]
+    ConfirmationRequired,
+
+    /// The keychain failed for a reason UroPay cannot classify.
+    ///
+    /// The detail is scrubbed before it can be displayed or logged.
+    #[error("keychain operation failed: {detail}")]
+    KeychainFailed {
+        /// Scrubbed description of the failure.
+        detail: ExternalText,
+    },
+
+    /// The address derived from the key differs from the stored one.
+    ///
+    /// Either the key was replaced or the stored address was tampered with. Both are
+    /// refusals, never a silent "use the derived one instead".
+    #[error("the key does not belong to the stored address; refusing to continue")]
+    AddressMismatch,
+
     // ---------------------------------------------------------------- financial
     /// The amount is not a plain non-negative decimal number.
     #[error("invalid amount: expected a plain decimal number such as 12 or 1.5")]
@@ -167,6 +218,13 @@ pub enum Error {
     },
 
     // ------------------------------------------------------------------ network
+    /// No RPC endpoint is configured, so there is nothing to ask.
+    ///
+    /// A configuration problem, not a blockchain one: retrying the same call without
+    /// setting `rpc_url` cannot succeed.
+    #[error("no RPC endpoint configured; set rpc_url in the configuration")]
+    RpcNotConfigured,
+
     /// The endpoint did not answer: connection refused, DNS failure or timeout.
     ///
     /// Retryable. For an already submitted transaction, the known hash is checked
@@ -182,6 +240,16 @@ pub enum Error {
         /// JSON-RPC error code reported by the node.
         code: i64,
         /// Scrubbed detail text.
+        detail: ExternalText,
+    },
+
+    /// The node answered, but not with a JSON-RPC envelope UroPay understands.
+    ///
+    /// A broken bridge or a captive portal answers 200 with HTML; treating that as a
+    /// transport failure would hide the real cause and invite a blind retry.
+    #[error("malformed RPC response: {detail}")]
+    RpcMalformed {
+        /// Scrubbed description of what went wrong.
         detail: ExternalText,
     },
 
@@ -266,6 +334,43 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// The wallet state file could not be read.
+    #[error("cannot read wallet state at {path}: {source}")]
+    StateRead {
+        /// File that failed.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The wallet state file could not be parsed.
+    #[error("cannot parse wallet state at {path}: {source}")]
+    StateParse {
+        /// File that failed.
+        path: PathBuf,
+        /// Underlying JSON error.
+        #[source]
+        source: serde_json::Error,
+    },
+
+    /// The wallet state file could not be written.
+    #[error("cannot write wallet state at {path}: {source}")]
+    StateWrite {
+        /// File or temporary file that failed.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The wallet state is not acceptable.
+    #[error("invalid wallet state: {reason}")]
+    StateInvalid {
+        /// What exactly is wrong.
+        reason: &'static str,
+    },
+
     /// The target platform has no private-file permissions to enforce.
     #[error("this platform does not support restricting configuration file permissions")]
     UnsupportedPlatform,
@@ -282,7 +387,12 @@ impl Error {
             Self::UnsupportedNetwork { .. }
             | Self::InvalidAddress
             | Self::ZeroRecipient
-            | Self::InvalidOperationId => ErrorKind::Security,
+            | Self::InvalidOperationId
+            | Self::InvalidPrivateKey
+            | Self::AddressMismatch
+            | Self::KeyAlreadyExists
+            | Self::AuthCancelled
+            | Self::ConfirmationRequired => ErrorKind::Security,
 
             Self::InvalidAmount
             | Self::TooManyDecimals { .. }
@@ -296,9 +406,19 @@ impl Error {
             | Self::SlippageTooHigh { .. }
             | Self::LimitsInverted { .. } => ErrorKind::Financial,
 
-            Self::RpcUnavailable | Self::RpcRejected { .. } => ErrorKind::Network,
+            Self::RpcUnavailable | Self::RpcRejected { .. } | Self::RpcMalformed { .. } => {
+                ErrorKind::Network
+            }
 
-            Self::ConfigHomeUnknown
+            Self::RpcNotConfigured
+            | Self::KeyNotFound
+            | Self::AuthUnavailable
+            | Self::KeychainFailed { .. }
+            | Self::StateRead { .. }
+            | Self::StateParse { .. }
+            | Self::StateWrite { .. }
+            | Self::StateInvalid { .. }
+            | Self::ConfigHomeUnknown
             | Self::ConfigPathInvalid
             | Self::UnsupportedConfigVersion { .. }
             | Self::InvalidRpcUrl
@@ -349,9 +469,29 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_endpoint_is_a_system_error_and_is_not_retryable() {
+        assert_eq!(Error::RpcNotConfigured.kind(), ErrorKind::System);
+        assert_eq!(Error::RpcNotConfigured.exit_code(), 1);
+        assert!(!Error::RpcNotConfigured.is_retryable());
+    }
+
+    #[test]
     fn address_error_does_not_echo_the_input() {
         let message = Error::InvalidAddress.to_string();
         assert!(!message.contains("0xdead"));
+    }
+
+    #[test]
+    fn key_errors_do_not_echo_the_key() {
+        let private_key = Error::InvalidPrivateKey.to_string();
+        assert!(!private_key.contains("deadbeef"));
+        assert!(
+            !private_key.contains("64"),
+            "no hint about the expected input length: {private_key}"
+        );
+
+        let mismatch = Error::AddressMismatch.to_string();
+        assert!(!mismatch.contains("0x"));
     }
 
     #[test]
@@ -363,6 +503,15 @@ mod tests {
         );
         assert_eq!(Error::InvalidAddress.kind(), ErrorKind::Security);
         assert_eq!(Error::InvalidOperationId.kind(), ErrorKind::Security);
+        assert_eq!(Error::InvalidPrivateKey.kind(), ErrorKind::Security);
+        assert_eq!(Error::KeyAlreadyExists.kind(), ErrorKind::Security);
+        assert_eq!(Error::AuthCancelled.kind(), ErrorKind::Security);
+        assert_eq!(Error::ConfirmationRequired.kind(), ErrorKind::Security);
+        assert_eq!(
+            Error::AddressMismatch.kind(),
+            ErrorKind::Security,
+            "a key that does not match the stored address is a security stop"
+        );
 
         assert_eq!(Error::ZeroAmount.kind(), ErrorKind::Financial);
         assert_eq!(
@@ -375,6 +524,13 @@ mod tests {
         );
 
         assert_eq!(Error::RpcUnavailable.kind(), ErrorKind::Network);
+        assert_eq!(
+            Error::RpcMalformed {
+                detail: ExternalText::new("not a JSON-RPC envelope")
+            }
+            .kind(),
+            ErrorKind::Network
+        );
 
         assert_eq!(Error::ConfigHomeUnknown.kind(), ErrorKind::System);
     }

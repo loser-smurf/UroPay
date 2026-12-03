@@ -1,0 +1,12 @@
+[package]
+name = "keychain-api-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Compile-only probe: does security-framework expose the Keychain APIs UroPay needs?"
+
+[workspace]
+
+[dependencies]
+core-foundation = "0.10"
+security-framework = { version = "3.7", features = ["OSX_10_15"] }

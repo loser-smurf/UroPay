@@ -33,11 +33,15 @@ pub const CONFIG_FILE_NAME: &str = "config.json";
 /// Default slippage: 1%, as required for the MVP quote.
 pub const DEFAULT_SLIPPAGE_BPS: u16 = 100;
 
-/// Default per-payment limit: $5.00.
-pub const DEFAULT_PER_PAYMENT_CENTS: u64 = 500;
+/// Default per-payment limit: $15.00.
+///
+/// Chosen together with the demo scenario, not against it: the demo transfers
+/// $10 USDC, and a $5 cap would reject UroPay's own scenario on a clean config.
+/// Fifteen dollars is still conservative for a test wallet on Sepolia.
+pub const DEFAULT_PER_PAYMENT_CENTS: u64 = 1_500;
 
-/// Default daily limit: $20.00.
-pub const DEFAULT_DAILY_CENTS: u64 = 2_000;
+/// Default daily limit: $50.00.
+pub const DEFAULT_DAILY_CENTS: u64 = 5_000;
 
 /// Interface language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -209,19 +213,30 @@ impl Config {
 ///
 /// Returns [`Error::ConfigHomeUnknown`] when `HOME` is not set.
 pub fn default_path() -> Result<PathBuf> {
+    Ok(default_data_dir()?.join(CONFIG_FILE_NAME))
+}
+
+/// Directory of every local UroPay file for the current user.
+///
+/// `~/Library/Application Support/UroPay` on macOS: one place for settings and wallet state,
+/// so permissions are enforced on a single directory.
+///
+/// # Errors
+///
+/// Returns [`Error::ConfigHomeUnknown`] when `HOME` is not set.
+pub fn default_data_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").ok_or(Error::ConfigHomeUnknown)?;
     Ok(PathBuf::from(home)
         .join("Library")
         .join("Application Support")
-        .join(crate::NAME)
-        .join(CONFIG_FILE_NAME))
+        .join(crate::NAME))
 }
 
 /// Accepts `https://…` or a plain-HTTP loopback endpoint, and nothing in between.
 ///
 /// Credentials in the URL (`https://user:key@host`) are rejected: a keyed endpoint
 /// is a secret and belongs in the Keychain.
-fn validate_rpc_url(url: &str) -> Result<()> {
+pub fn validate_rpc_url(url: &str) -> Result<()> {
     if url.trim() != url || url.contains(char::is_whitespace) {
         return Err(Error::InvalidRpcUrl);
     }
@@ -336,141 +351,50 @@ impl TryFrom<WireConfig> for Config {
 // ---------------------------------------------------------------------------
 // Filesystem
 //
-// UroPay targets macOS. On other platforms the private-permission guarantees cannot
-// be met, so the functions fail closed instead of writing a world-readable file.
+// Реализация живёт в `secure_fs`, чтобы настройки и состояние кошелька не разошлись
+// в требованиях к правам и атомарности. Здесь только перевод ошибок в доменные.
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
 fn ensure_private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    std::fs::create_dir_all(dir).map_err(|source| Error::ConfigWrite {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-
-    let wanted: u32 = 0o700;
-    let metadata = std::fs::metadata(dir).map_err(|source| Error::ConfigWrite {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-
-    if metadata.permissions().mode() & 0o777 != wanted {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(wanted)).map_err(
-            |source| Error::ConfigPermissions {
-                path: dir.to_path_buf(),
-                mode: wanted,
-                source,
-            },
-        )?;
-    }
-
-    Ok(())
+    crate::secure_fs::ensure_private_dir(dir).map_err(|source| write_error(dir, source))
 }
 
-#[cfg(not(unix))]
-fn ensure_private_dir(_dir: &Path) -> Result<()> {
-    Err(Error::UnsupportedPlatform)
-}
-
-/// Reads the file and makes sure it is not readable by other users.
-///
-/// Fails closed: if the mode cannot be tightened, loading stops rather than
-/// continuing with a file anybody on the machine can read.
-#[cfg(unix)]
 fn read_private(path: &Path) -> Result<Vec<u8>> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let bytes = std::fs::read(path).map_err(|source| Error::ConfigRead {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    let metadata = std::fs::metadata(path).map_err(|source| Error::ConfigRead {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    let wanted: u32 = 0o600;
-    if metadata.permissions().mode() & 0o077 != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(wanted)).map_err(
-            |source| Error::ConfigPermissions {
-                path: path.to_path_buf(),
-                mode: wanted,
-                source,
-            },
-        )?;
-    }
-    Ok(bytes)
+    crate::secure_fs::read_private(path).map_err(|source| read_error(path, source))
 }
 
-#[cfg(not(unix))]
-fn read_private(path: &Path) -> Result<Vec<u8>> {
-    let _ = path;
-    Err(Error::UnsupportedPlatform)
-}
-
-/// Path of the temporary file placed next to `path`.
-fn temp_path(path: &Path) -> PathBuf {
-    let name = path.file_name().map_or_else(
-        || CONFIG_FILE_NAME.to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    path.with_file_name(format!(".{name}.{}.tmp", std::process::id()))
-}
-
-/// Writes bytes to `path` via a temporary file, so readers never see a partial file.
-#[cfg(unix)]
 fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
+    crate::secure_fs::write_atomic_private(path, bytes).map_err(|source| write_error(path, source))
+}
 
-    let tmp = temp_path(path);
-
-    // A leftover temp file can only come from a crashed run; the app is single-instance.
-    match std::fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => return Err(Error::ConfigWrite { path: tmp, source }),
-    }
-
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|source| Error::ConfigWrite {
-            path: tmp.clone(),
+fn read_error(path: &Path, source: std::io::Error) -> Error {
+    if source.kind() == std::io::ErrorKind::PermissionDenied {
+        Error::ConfigPermissions {
+            path: path.to_path_buf(),
+            mode: crate::secure_fs::FILE_MODE,
             source,
-        })?;
-
-    file.write_all(bytes).map_err(|source| Error::ConfigWrite {
-        path: tmp.clone(),
-        source,
-    })?;
-    file.sync_all().map_err(|source| Error::ConfigWrite {
-        path: tmp.clone(),
-        source,
-    })?;
-    drop(file);
-
-    std::fs::rename(&tmp, path).map_err(|source| Error::ConfigWrite {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    // Best effort: makes the rename itself durable, not only the file contents.
-    if let Ok(dir) = std::fs::File::open(path.parent().unwrap_or(path)) {
-        let _ = dir.sync_all();
+        }
+    } else {
+        Error::ConfigRead {
+            path: path.to_path_buf(),
+            source,
+        }
     }
-
-    Ok(())
 }
 
-#[cfg(not(unix))]
-fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let _ = (path, bytes);
-    Err(Error::UnsupportedPlatform)
+fn write_error(path: &Path, source: std::io::Error) -> Error {
+    if source.kind() == std::io::ErrorKind::PermissionDenied {
+        Error::ConfigPermissions {
+            path: path.to_path_buf(),
+            mode: crate::secure_fs::DIR_MODE,
+            source,
+        }
+    } else {
+        Error::ConfigWrite {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -506,8 +430,8 @@ mod tests {
         assert_eq!(config.chain.get(), SEPOLIA_CHAIN_ID);
         assert_eq!(config.locale, Locale::En);
         assert_eq!(config.slippage_bps, 100);
-        assert_eq!(config.limits.per_payment, UsdCents::from_cents(500));
-        assert_eq!(config.limits.daily, UsdCents::from_cents(2_000));
+        assert_eq!(config.limits.per_payment, UsdCents::from_cents(1_500));
+        assert_eq!(config.limits.daily, UsdCents::from_cents(5_000));
         assert!(
             config.rpc_url.is_none(),
             "no endpoint is configured by default"
@@ -524,7 +448,7 @@ mod tests {
             locale: Locale::Ru,
             slippage_bps: 250,
             limits: Limits {
-                per_payment: UsdCents::from_cents(500),
+                per_payment: UsdCents::from_cents(1_500),
                 daily: UsdCents::from_cents(50_000),
             },
             rpc_url: Some("https://rpc.example.org/sepolia".to_owned()),

@@ -1,5 +1,6 @@
 # Build artifacts
 /target
+/spikes/*/target
 **/*.rs.bk
 
 # Secrets — never commit these

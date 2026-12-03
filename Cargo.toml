@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/uropay-core", "apps/uropay"]
+members = ["crates/uropay-core", "crates/uropay-signer", "crates/uropay-chain", "apps/uropay"]
+# Compile-only probes: их не собирает общий прогон и не тянет CI
+# (spikes/keychain-api — отдельный workspace, см. README рядом с ним).
+exclude = ["spikes/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,14 +12,22 @@ rust-version = "1.85"
 license = "MIT"
 
 [workspace.dependencies]
+alloy-primitives = "1.7"
 uropay-core = { path = "crates/uropay-core" }
+uropay-signer = { path = "crates/uropay-signer" }
+uropay-chain = { path = "crates/uropay-chain" }
 
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
+k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+security-framework = { version = "3.7", features = ["OSX_10_15"] }
 serde_json = "1.0"
 tempfile = "3.27"
+zeroize = { version = "1.8", features = ["derive"] }
 thiserror = "2.0"
 tracing = "0.1"
+tokio = { version = "1.40", features = ["rt", "macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [workspace.lints.rust]

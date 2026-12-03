@@ -1,0 +1,434 @@
+//! Minimal Ethereum JSON-RPC client for Sepolia.
+//!
+//! Deliberately thin: plain JSON-RPC over HTTPS, no provider abstraction. What matters
+//! here is not features but the two guarantees the rest of UroPay relies on:
+//!
+//! 1. **Sepolia or nothing.** [`ChainClient::connect`] asks the node for `eth_chainId` and
+//!    refuses to build if the answer is not `11155111`. [`ChainClient::ensure_sepolia`]
+//!    repeats that check before anything is signed (stage 4.5).
+//! 2. **No secrets in errors.** Transport failures become [`Error::RpcUnavailable`] with no
+//!    detail at all; node messages become [`Error::RpcRejected`] with the text scrubbed by
+//!    `redact::ExternalText`. An endpoint with an API key in the path cannot leak through
+//!    an error, a log or a `Debug` of this client.
+//!
+//! Reads only: balance, nonce, fees. Nothing here signs or sends a transaction.
+
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use alloy_primitives::{Address, U256};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use uropay_core::chain::ChainId;
+use uropay_core::config::validate_rpc_url;
+use uropay_core::redact::ExternalText;
+use uropay_core::{Error, Result, Token, TokenAmount};
+
+use crate::contracts::{self, BALANCE_OF_SELECTOR};
+
+/// How long one RPC request may take before it counts as a transport failure.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Balances and nonce of one address, read in a single call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holdings {
+    /// Native ETH balance.
+    pub eth: TokenAmount,
+    /// USDC balance.
+    pub usdc: TokenAmount,
+    /// Transaction count of the address, used as the next nonce.
+    pub nonce: u64,
+}
+
+/// EIP-1559 fee parameters for the next transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fees {
+    /// Ceiling the user is willing to pay per gas.
+    pub max_fee_per_gas: U256,
+    /// Tip paid to the validator per gas.
+    pub max_priority_fee_per_gas: U256,
+    /// Base fee of the latest block, the part burned by the protocol.
+    pub base_fee_per_gas: U256,
+}
+
+/// Read-only Sepolia client.
+pub struct ChainClient {
+    http: reqwest::Client,
+    /// Endpoint, never printed: a keyed RPC URL is a secret.
+    endpoint: String,
+    chain: ChainId,
+    next_id: AtomicU64,
+}
+
+impl fmt::Debug for ChainClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ChainClient({}, <endpoint>)", self.chain)
+    }
+}
+
+impl ChainClient {
+    /// Connects to `endpoint` and verifies the chain ID.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidRpcUrl`] for a non-HTTPS endpoint or one with embedded credentials;
+    /// - [`Error::RpcUnavailable`] if the node does not answer;
+    /// - [`Error::RpcRejected`] if the node answers with an error;
+    /// - [`Error::UnsupportedNetwork`] if the chain ID is not Sepolia.
+    pub async fn connect(endpoint: &str) -> Result<Self> {
+        validate_rpc_url(endpoint)?;
+
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|_| Error::RpcUnavailable)?;
+
+        let client = Self {
+            http,
+            endpoint: endpoint.trim().to_owned(),
+            chain: ChainId::SEPOLIA,
+            next_id: AtomicU64::new(1),
+        };
+
+        let chain = client.ensure_sepolia().await?;
+        Ok(Self { chain, ..client })
+    }
+
+    /// Chain this client is bound to, always Sepolia.
+    #[must_use]
+    pub const fn chain(&self) -> ChainId {
+        self.chain
+    }
+
+    /// Re-reads `eth_chainId` and refuses anything but Sepolia.
+    ///
+    /// Called again before signing: a node that was Sepolia at startup must still be
+    /// Sepolia when a transaction is about to be authorized.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnsupportedNetwork`] for any other chain, plus the transport errors of
+    /// [`ChainClient::connect`].
+    pub async fn ensure_sepolia(&self) -> Result<ChainId> {
+        let value = self.call("eth_chainId", json!([])).await?;
+        let raw = parse_quantity(text_of(&value)?)?;
+        let chain_id: u64 = raw
+            .try_into()
+            .map_err(|_| malformed("chain id does not fit in u64"))?;
+        ChainId::ensure(chain_id)
+    }
+
+    /// Native ETH balance.
+    ///
+    /// # Errors
+    ///
+    /// Transport and protocol errors; see [`ChainClient::connect`].
+    pub async fn eth_balance(&self, owner: Address) -> Result<TokenAmount> {
+        let value = self
+            .call("eth_getBalance", json!([owner.to_string(), "latest"]))
+            .await?;
+        let wei = parse_quantity(text_of(&value)?)?;
+        Ok(TokenAmount::from_base_units(Token::Eth, wei))
+    }
+
+    /// USDC balance, read with `balanceOf` on the Sepolia USDC contract.
+    ///
+    /// # Errors
+    ///
+    /// Transport and protocol errors; see [`ChainClient::connect`].
+    pub async fn usdc_balance(&self, owner: Address) -> Result<TokenAmount> {
+        let call = json!([
+            {
+                "to": contracts::USDC.to_string(),
+                "data": balance_of_calldata(owner),
+            },
+            "latest"
+        ]);
+        let value = self.call("eth_call", call).await?;
+        let amount = parse_quantity(text_of(&value)?)?;
+        Ok(TokenAmount::from_base_units(Token::Usdc, amount))
+    }
+
+    /// Balance of any supported token.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ChainClient::eth_balance`] and [`ChainClient::usdc_balance`].
+    pub async fn token_balance(&self, token: Token, owner: Address) -> Result<TokenAmount> {
+        match token {
+            Token::Eth => self.eth_balance(owner).await,
+            Token::Usdc => self.usdc_balance(owner).await,
+        }
+    }
+
+    /// Transaction count of `owner` at the `pending` block, which is the next nonce.
+    ///
+    /// # Errors
+    ///
+    /// Transport and protocol errors; see [`ChainClient::connect`].
+    pub async fn nonce(&self, owner: Address) -> Result<u64> {
+        let value = self
+            .call(
+                "eth_getTransactionCount",
+                json!([owner.to_string(), "pending"]),
+            )
+            .await?;
+        parse_quantity(text_of(&value)?)?
+            .try_into()
+            .map_err(|_| malformed("nonce does not fit in u64"))
+    }
+
+    /// EIP-1559 fee parameters.
+    ///
+    /// If the node does not support `eth_maxPriorityFeePerGas`, `eth_gasPrice` is used as
+    /// the tip. That overpays rather than underpays, and the fallback is documented rather
+    /// than silent.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Overflow`] if the computed ceiling does not fit in 256 bits, plus the
+    /// transport errors of [`ChainClient::connect`].
+    pub async fn fees(&self) -> Result<Fees> {
+        let base_fee_per_gas = self.base_fee_per_gas().await?;
+        let max_priority_fee_per_gas = self.max_priority_fee_per_gas().await?;
+
+        let max_fee_per_gas = base_fee_per_gas
+            .checked_mul(U256::from(2))
+            .and_then(|doubled| doubled.checked_add(max_priority_fee_per_gas))
+            .ok_or(Error::Overflow)?;
+
+        Ok(Fees {
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            base_fee_per_gas,
+        })
+    }
+
+    /// Balances and nonce of one address.
+    ///
+    /// # Errors
+    ///
+    /// Transport and protocol errors; see [`ChainClient::connect`].
+    pub async fn holdings(&self, owner: Address) -> Result<Holdings> {
+        let eth = self.eth_balance(owner).await?;
+        let usdc = self.usdc_balance(owner).await?;
+        let nonce = self.nonce(owner).await?;
+        Ok(Holdings { eth, usdc, nonce })
+    }
+
+    async fn base_fee_per_gas(&self) -> Result<U256> {
+        let block = self
+            .call("eth_getBlockByNumber", json!(["latest", false]))
+            .await?;
+        match block.get("baseFeePerGas").and_then(Value::as_str) {
+            Some(text) => parse_quantity(text),
+            // Pre-London block or a node without the field: no base fee to account for.
+            None => Ok(U256::ZERO),
+        }
+    }
+
+    async fn max_priority_fee_per_gas(&self) -> Result<U256> {
+        match self.call("eth_maxPriorityFeePerGas", json!([])).await {
+            Ok(value) => parse_quantity(text_of(&value)?),
+            Err(Error::RpcRejected { .. } | Error::RpcMalformed { .. }) => {
+                let value = self.call("eth_gasPrice", json!([])).await?;
+                parse_quantity(text_of(&value)?)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// One JSON-RPC call: build, post, unwrap the envelope.
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let body = serde_json::to_vec(&Request {
+            jsonrpc: "2.0",
+            id,
+            method,
+            params,
+        })
+        .map_err(|_| malformed("request could not be serialized"))?;
+
+        let response = self
+            .http
+            .post(&self.endpoint)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| Error::RpcUnavailable)?;
+
+        let bytes = response.bytes().await.map_err(|_| Error::RpcUnavailable)?;
+
+        let parsed: Response = serde_json::from_slice(&bytes).map_err(|_| {
+            malformed(&format!(
+                "not a JSON-RPC envelope: {}",
+                String::from_utf8_lossy(&bytes)
+            ))
+        })?;
+
+        if let Some(error) = parsed.error {
+            return Err(Error::RpcRejected {
+                code: error.code,
+                detail: ExternalText::new(&error.message),
+            });
+        }
+
+        parsed
+            .result
+            .ok_or_else(|| malformed("response contains neither result nor error"))
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Request<'a> {
+    jsonrpc: &'static str,
+    id: u64,
+    method: &'a str,
+    params: Value,
+}
+
+#[derive(Deserialize)]
+struct Response {
+    result: Option<Value>,
+    error: Option<RpcErrorPayload>,
+}
+
+#[derive(Deserialize)]
+struct RpcErrorPayload {
+    code: i64,
+    message: String,
+}
+
+fn malformed(detail: &str) -> Error {
+    Error::RpcMalformed {
+        detail: ExternalText::new(detail),
+    }
+}
+
+/// The `result` field as a string, as every read method above expects.
+fn text_of(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .ok_or_else(|| malformed("result is not a string"))
+}
+
+/// Parses a `0x`-prefixed hex quantity into a 256-bit integer.
+fn parse_quantity(text: &str) -> Result<U256> {
+    let body = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .ok_or_else(|| malformed("quantity is not 0x-prefixed"))?;
+
+    if body.is_empty() || body.len() > 64 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(malformed("quantity is not valid hex"));
+    }
+
+    U256::from_str_radix(body, 16).map_err(|_| malformed("quantity does not fit in 256 bits"))
+}
+
+/// ABI calldata for `balanceOf(address)`.
+fn balance_of_calldata(owner: Address) -> String {
+    let mut bytes = Vec::with_capacity(4 + 32);
+    bytes.extend_from_slice(&BALANCE_OF_SELECTOR);
+    bytes.extend_from_slice(&[0u8; 12]);
+    bytes.extend_from_slice(owner.as_slice());
+
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(2 + 2 * bytes.len());
+    out.push_str("0x");
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+    use alloy_primitives::{Address, U256};
+
+    use super::{balance_of_calldata, parse_quantity, ChainClient};
+    use uropay_core::Error;
+
+    #[test]
+    fn parses_hex_quantities() {
+        assert_eq!(parse_quantity("0x0").expect("zero"), U256::ZERO);
+        assert_eq!(parse_quantity("0x1").expect("one"), U256::from(1));
+        assert_eq!(
+            parse_quantity("0xde0b6b3a7640000").expect("1 ETH in wei"),
+            U256::from(1_000_000_000_000_000_000u64),
+        );
+        assert_eq!(
+            parse_quantity("0x0000000000000000000000000000000000000000000000000000000000000001")
+                .expect("32-byte ABI word with leading zeros"),
+            U256::from(1),
+        );
+    }
+
+    #[test]
+    fn rejects_broken_quantities() {
+        for bad in ["", "1", "0x", "0xzz", "0x1_0", "0x 1"] {
+            assert!(
+                matches!(parse_quantity(bad), Err(Error::RpcMalformed { .. })),
+                "expected rejection of {bad:?}"
+            );
+        }
+        assert!(matches!(
+            parse_quantity(&format!("0x{}", "f".repeat(65))),
+            Err(Error::RpcMalformed { .. })
+        ));
+    }
+
+    #[test]
+    fn balance_of_calldata_has_selector_and_padded_address() {
+        let owner: Address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+            .parse()
+            .expect("valid address");
+        let calldata = balance_of_calldata(owner);
+
+        assert_eq!(&calldata[..10], "0x70a08231", "selector");
+        assert_eq!(calldata.len(), 2 + 72, "0x + 4 + 32 bytes");
+        assert_eq!(&calldata[10..34], "0".repeat(24), "12-byte left padding");
+        assert!(calldata.ends_with("d8da6bf26964af9d7eed9e03e53415d37aa96045"));
+    }
+
+    #[tokio::test]
+    async fn refuses_a_plain_http_endpoint_before_any_request() {
+        let error = ChainClient::connect("http://rpc.example.org").await;
+        assert!(matches!(error, Err(Error::InvalidRpcUrl)));
+    }
+
+    #[tokio::test]
+    async fn refuses_an_endpoint_with_embedded_credentials() {
+        let error = ChainClient::connect("https://user:key@rpc.example.org").await;
+        assert!(matches!(error, Err(Error::InvalidRpcUrl)));
+    }
+
+    /// Network test: runs only explicitly.
+    ///
+    /// `SEPOLIA_RPC_URL=https://… cargo test -p uropay-chain -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "трогает сеть; запускается только явно"]
+    async fn reads_balances_and_nonce_from_sepolia() {
+        let endpoint = std::env::var("SEPOLIA_RPC_URL").expect("SEPOLIA_RPC_URL must be set");
+        let client = ChainClient::connect(&endpoint).await.expect("connect");
+
+        assert_eq!(client.chain().get(), uropay_core::SEPOLIA_CHAIN_ID);
+
+        let owner: Address = "0xd8dA6BF26964aF9D7eFb8bE6B5C6B0b5d3f0e2b0F1c2D3e4F5a6B7c"
+            .parse()
+            .unwrap_or(Address::ZERO);
+        let _ = owner; // адрес-заглушка не используется: баланс читается для нулевого адреса
+
+        let holdings = client.holdings(Address::ZERO).await.expect("read holdings");
+        println!("holdings of the zero address: {holdings:?}");
+
+        let fees = client.fees().await.expect("read fees");
+        println!("fees: {fees:?}");
+        assert!(fees.max_fee_per_gas >= fees.base_fee_per_gas);
+    }
+}

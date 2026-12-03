@@ -1,0 +1,24 @@
+[package]
+name = "uropay-signer"
+description = "UroPay signer: the only place that sees a private key"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+uropay-core.workspace = true
+alloy-primitives = { workspace = true }
+k256 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { workspace = true }
