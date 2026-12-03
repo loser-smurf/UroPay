@@ -42,6 +42,15 @@ pub struct Holdings {
     pub nonce: u64,
 }
 
+/// A mined transaction receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Receipt {
+    /// `true` for a successful transaction, `false` for a revert.
+    pub status: bool,
+    /// Block the transaction was included in.
+    pub block_number: u64,
+}
+
 /// EIP-1559 fee parameters for the next transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fees {
@@ -246,6 +255,65 @@ impl ChainClient {
         parse_quantity(text_of(&result)?)?
             .try_into()
             .map_err(|_| malformed("gas estimate does not fit in u64"))
+    }
+
+    /// Broadcasts an already signed transaction and returns its hash.
+    ///
+    /// The client does not sign and does not build the transaction: raw bytes come from
+    /// `uropay-signer`, and the executor writes the hash to the journal before calling this.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RpcRejected`] with scrubbed detail when the node refuses, plus transport
+    /// errors. An ambiguous transport failure is the caller's problem to resolve by hash.
+    pub async fn eth_send_raw_transaction(&self, raw: &[u8]) -> Result<String> {
+        let result = self
+            .call("eth_sendRawTransaction", json!([hex_data(raw)]))
+            .await?;
+        Ok(text_of(&result)?.to_owned())
+    }
+
+    /// The receipt of `hash`, or `None` while the transaction is unknown or pending.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RpcMalformed`] if the node answers with something that is not a receipt,
+    /// plus transport errors.
+    pub async fn transaction_receipt(&self, hash: &str) -> Result<Option<Receipt>> {
+        let result = self
+            .call("eth_getTransactionReceipt", json!([hash]))
+            .await?;
+        if result.is_null() {
+            return Ok(None);
+        }
+
+        let status = result
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| malformed("receipt has no status"))?;
+        let status = !parse_quantity(status)?.is_zero();
+
+        let block_number = match result.get("blockNumber").and_then(Value::as_str) {
+            Some(text) => parse_quantity(text)?
+                .try_into()
+                .map_err(|_| malformed("block number does not fit in u64"))?,
+            None => return Err(malformed("receipt has no block number")),
+        };
+
+        Ok(Some(Receipt {
+            status,
+            block_number,
+        }))
+    }
+
+    /// Whether the node knows `hash` at all, without needing a receipt.
+    ///
+    /// # Errors
+    ///
+    /// Transport errors only; a malformed envelope is [`Error::RpcMalformed`].
+    pub async fn transaction_known(&self, hash: &str) -> Result<bool> {
+        let result = self.call("eth_getTransactionByHash", json!([hash])).await?;
+        Ok(!result.is_null())
     }
 
     /// Balances and nonce of one address.
@@ -493,6 +561,19 @@ mod tests {
         assert_eq!(calldata.len(), 2 + 72, "0x + 4 + 32 bytes");
         assert_eq!(&calldata[10..34], "0".repeat(24), "12-byte left padding");
         assert!(calldata.ends_with("d8da6bf26964af9d7eed9e03e53415d37aa96045"));
+    }
+
+    #[tokio::test]
+    async fn a_dead_endpoint_is_a_transport_error_not_a_panic() {
+        // Локальный порт, который никто не слушает: соединение отклоняется сразу, средства
+        // не тратятся, внешняя сеть не нужна.
+        let error = ChainClient::connect("https://127.0.0.1:1")
+            .await
+            .expect_err("dead endpoint must fail");
+        assert!(matches!(error, Error::RpcUnavailable));
+        assert_eq!(error.kind(), uropay_core::ErrorKind::Network);
+        assert_eq!(error.exit_code(), 4);
+        assert!(error.is_retryable());
     }
 
     #[tokio::test]

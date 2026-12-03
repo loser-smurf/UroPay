@@ -12,4 +12,4 @@
 pub mod client;
 pub mod contracts;
 
-pub use client::{ChainClient, Fees, Holdings};
+pub use client::{ChainClient, Fees, Holdings, Receipt};

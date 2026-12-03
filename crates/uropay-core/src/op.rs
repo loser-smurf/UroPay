@@ -68,6 +68,23 @@ impl OperationId {
         Ok(Self(bytes))
     }
 
+    /// A derived ID for one transaction inside a plan.
+    ///
+    /// A plan can need more than one transaction (approve, then swap). Each gets its own
+    /// journal record so a lost answer about one of them cannot hide the other; the tag
+    /// keeps them distinct and reproducible.
+    #[must_use]
+    pub fn child(self, tag: u8) -> Self {
+        let mut material = Vec::with_capacity(17);
+        material.extend_from_slice(&self.0);
+        material.push(tag);
+
+        let digest = alloy_primitives::keccak256(&material);
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&digest[..16]);
+        Self(id)
+    }
+
     /// Lowercase hex, no prefix. Used as the key in local operation state.
     #[must_use]
     pub fn to_hex(self) -> String {
@@ -332,6 +349,18 @@ mod tests {
             id.as_bytes()
         );
         assert_eq!(id.to_string(), "00112233445566778899aabbccddeeff");
+    }
+
+    #[test]
+    fn child_ids_are_distinct_and_stable() {
+        let id = OperationId::from_hex("0x00112233445566778899aabbccddeeff").expect("valid");
+        let approve = id.child(0);
+        let swap = id.child(1);
+
+        assert_ne!(approve, swap);
+        assert_eq!(approve, id.child(0), "same tag, same child");
+        assert_ne!(approve, id);
+        assert_eq!(approve.to_hex().len(), 32);
     }
 
     #[test]

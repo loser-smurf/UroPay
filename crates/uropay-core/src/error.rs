@@ -97,6 +97,30 @@ pub enum Error {
     #[error("sender is the zero address")]
     ZeroSender,
 
+    /// The action is not on the policy allowlist.
+    #[error("this action is not allowed by policy")]
+    ActionNotAllowed,
+
+    /// A plan calls a contract outside the allowlist.
+    #[error("a plan calls a contract that is not on the allowlist")]
+    ContractNotAllowed,
+
+    /// The plan's lifetime has passed; a fresh plan and a fresh confirmation are needed.
+    #[error("the plan has expired; build a new one and confirm it again")]
+    PlanExpired,
+
+    /// This plan ID was already authorized once.
+    #[error("this plan was already used; authorization is one-shot")]
+    PlanReplayed,
+
+    /// The nonce moved between planning and signing.
+    #[error("the account nonce changed; build a new plan")]
+    NonceChanged,
+
+    /// The quote moved materially between planning and signing.
+    #[error("the quote changed; build a new plan")]
+    QuoteChanged,
+
     /// An operation identifier is not 32 hex digits.
     #[error("invalid operation id: expected 32 hex digits")]
     InvalidOperationId,
@@ -234,6 +258,26 @@ pub enum Error {
         fee: u32,
     },
 
+    /// The payment is above the per-payment limit.
+    #[error("the payment is above the per-payment limit")]
+    LimitExceededPayment,
+
+    /// The payment would exceed the daily limit, including reserved amounts.
+    #[error("the daily limit is reached; reserved amounts count towards it")]
+    LimitExceededDaily,
+
+    /// The balance changed between planning and signing.
+    #[error("the balance changed; build a new plan")]
+    BalanceChanged,
+
+    /// The amount is non-zero but worth less than one cent, so limits cannot see it.
+    #[error("the amount is below one cent; spending limits cannot account for it")]
+    ValueBelowCent,
+
+    /// The transaction was included but reverted.
+    #[error("the transaction was included and reverted; nothing was moved")]
+    ReceiptReverted,
+
     /// The Uniswap factory has no pool for this pair at this fee tier, or the pool is
     /// empty. A quote cannot be produced and the swap must not be attempted.
     #[error("no Uniswap pool with liquidity for this pair at fee tier {fee}")]
@@ -308,6 +352,10 @@ pub enum Error {
     },
 
     // ------------------------------------------------------------------- system
+    /// Another UroPay operation holds the wallet lock.
+    #[error("another operation is in progress for this wallet; try again when it finishes")]
+    LockUnavailable,
+
     /// `$HOME` is not set, so the configuration location is unknown.
     #[error("cannot locate the configuration directory: HOME is not set")]
     ConfigHomeUnknown,
@@ -443,6 +491,12 @@ impl Error {
             | Self::ZeroRecipient
             | Self::InvalidOperationId
             | Self::ZeroSender
+            | Self::ActionNotAllowed
+            | Self::ContractNotAllowed
+            | Self::PlanExpired
+            | Self::PlanReplayed
+            | Self::NonceChanged
+            | Self::QuoteChanged
             | Self::InvalidPrivateKey
             | Self::AddressMismatch
             | Self::KeyAlreadyExists
@@ -458,6 +512,11 @@ impl Error {
             | Self::DeadlineExpired
             | Self::DeadlineTooFar { .. }
             | Self::UnsupportedFeeTier { .. }
+            | Self::LimitExceededPayment
+            | Self::LimitExceededDaily
+            | Self::BalanceChanged
+            | Self::ValueBelowCent
+            | Self::ReceiptReverted
             | Self::PoolNotFound { .. }
             | Self::ZeroMinimumOut
             | Self::Overflow
@@ -474,6 +533,7 @@ impl Error {
             }
 
             Self::RpcNotConfigured
+            | Self::LockUnavailable
             | Self::KeyNotFound
             | Self::AuthUnavailable
             | Self::KeychainFailed { .. }
@@ -542,6 +602,38 @@ mod tests {
             assert_eq!(error.exit_code(), 2);
             assert!(!error.is_retryable());
         }
+    }
+
+    #[test]
+    fn policy_errors_split_into_security_and_financial() {
+        for error in [
+            Error::ActionNotAllowed,
+            Error::ContractNotAllowed,
+            Error::PlanExpired,
+            Error::PlanReplayed,
+            Error::NonceChanged,
+            Error::QuoteChanged,
+        ] {
+            assert_eq!(error.kind(), ErrorKind::Security, "{error}");
+            assert_eq!(error.exit_code(), 3);
+            assert!(!error.is_retryable());
+        }
+
+        for error in [
+            Error::LimitExceededPayment,
+            Error::LimitExceededDaily,
+            Error::BalanceChanged,
+            Error::ValueBelowCent,
+            Error::ReceiptReverted,
+        ] {
+            assert_eq!(error.kind(), ErrorKind::Financial, "{error}");
+            assert_eq!(error.exit_code(), 2);
+            assert!(!error.is_retryable());
+        }
+
+        assert_eq!(Error::LockUnavailable.kind(), ErrorKind::System);
+        assert_eq!(Error::LockUnavailable.exit_code(), 1);
+        assert!(!Error::LockUnavailable.is_retryable());
     }
 
     #[test]

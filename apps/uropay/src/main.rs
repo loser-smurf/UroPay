@@ -1,19 +1,20 @@
 //! UroPay entry point.
 //!
 //! The binary stays thin: it sets up logging, parses arguments and hands control to the
-//! library. No signing and no secrets live here; the only network calls it makes go
-//! through the read-only [`uropay_chain`] client, and the only wallet data it reads is
-//! the public address from the state file.
+//! library. No secrets live here: read-only commands (`check`, `balance`, `plan`, `quote`)
+//! never touch the key, and the sending path (`send`, `swap`) goes through [`flow`], which
+//! shows the card, asks for the confirmation word, takes the wallet lock and only then
+//! reads the key via macOS Touch ID.
 //!
-//! Nothing in this file can sign or send: `balance` and `check` are read-only, and the
-//! key stays behind [`uropay_signer`]'s interface. A future sending command must reuse
-//! the plan + Touch ID path, not add a shortcut here (см. `AGENTS.md`, раздел 3).
+//! There is no shortcut around that path: no flag, no environment variable and no second
+//! command signs or sends (см. `AGENTS.md`, раздел 3).
 //!
 //! Errors are reported by kind, with a stable exit code (see
 //! [`uropay_core::Error::exit_code`]) so a demo script or a menu-bar supervisor can
 //! tell a security stop from a network hiccup without parsing text.
 
 mod cli;
+mod flow;
 mod logging;
 
 use std::process::ExitCode;
@@ -26,7 +27,7 @@ use uropay_core::{Config, Error, Recipient, Result, Token, TokenAmount, Transfer
 use uropay_signer::StateFile;
 use uropay_uniswap::{min_amount_out, quote_exact_input_single, FEE_TIER};
 
-use crate::cli::{Cli, Command, PlanArgs, QuoteArgs};
+use crate::cli::{Cli, Command, PlanArgs, QuoteArgs, SendArgs, SwapArgs};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -81,6 +82,8 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Balance) => balance(&config).await,
         Some(Command::Plan(args)) => plan(&config, args).await,
         Some(Command::Quote(args)) => quote(&config, args).await,
+        Some(Command::Send(args)) => send(&config, args).await,
+        Some(Command::Swap(args)) => swap(&config, args).await,
     }
 }
 
@@ -155,6 +158,7 @@ async fn plan(config: &Config, args: PlanArgs) -> Result<()> {
         nonce: holdings.nonce,
         max_fee_per_gas: fees.max_fee_per_gas,
         max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+        now_unix: flow::now_unix(),
     };
 
     let action = TransferAction {
@@ -194,6 +198,37 @@ async fn quote(config: &Config, args: QuoteArgs) -> Result<()> {
     Ok(())
 }
 
+/// Sends a transfer through the authorized path: card, confirmation, Touch ID, receipt.
+async fn send(config: &Config, args: SendArgs) -> Result<()> {
+    let outcome = flow::send_transfer(config, &args.to, &args.amount, &args.token).await?;
+    report(outcome);
+    Ok(())
+}
+
+/// Swaps through the same authorized path.
+async fn swap(config: &Config, args: SwapArgs) -> Result<()> {
+    let outcome = flow::send_swap(config, &args.amount, &args.from, &args.to).await?;
+    report(outcome);
+    Ok(())
+}
+
+fn report(outcome: flow::Outcome) {
+    match outcome {
+        flow::Outcome::Confirmed { hash, block_number } => {
+            println!("Confirmed in block {block_number}.");
+            println!("Hash: {hash}");
+            println!("Explorer: https://sepolia.etherscan.io/tx/{hash}");
+        }
+        flow::Outcome::Pending { hash } => {
+            println!("Pending: the node did not return a receipt in time.");
+            println!("Hash: {hash}");
+            println!(
+                "Status is unknown; nothing was retried. Check this hash before anything else."
+            );
+        }
+    }
+}
+
 fn print_summary(config: &Config) {
     println!(
         "{} {} — bootstrap build.",
@@ -216,7 +251,7 @@ fn print_summary(config: &Config) {
     );
     println!(
         "Read-only: `uropay check` verifies the endpoint, `uropay balance` reads balances, \
-         `uropay plan` builds a transfer plan, `uropay quote` prices a swap."
+         `uropay plan` builds a transfer plan, `uropay quote` prices a swap, `uropay send`/`swap`          execute after confirmation and Touch ID."
     );
     println!("Wallet, voice and transactions are not wired up yet.");
 }

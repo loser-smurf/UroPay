@@ -15,9 +15,11 @@ pub mod key;
 pub mod macos;
 pub mod state;
 pub mod store;
+pub mod tx;
 pub mod wallet;
 
 pub use key::{WalletKey, PRIVATE_KEY_HEX_LEN, PRIVATE_KEY_LEN};
 pub use state::{StateFile, WalletState, WALLET_STATE_FILE, WALLET_STATE_VERSION};
 pub use store::{InMemoryStore, Item, KeychainStore, Method};
+pub use tx::{SignedTx, UnsignedTx, EIP1559_TYPE};
 pub use wallet::{DeleteConfirmation, ReplaceConfirmation};

@@ -44,6 +44,38 @@ pub enum Command {
     Plan(PlanArgs),
     /// Quotes an ETH/USDC swap through QuoterV2. Does not sign and does not send.
     Quote(QuoteArgs),
+    /// Sends USDC or ETH after the card and Touch ID. This one does send.
+    Send(SendArgs),
+    /// Swaps ETH/USDC after the card and Touch ID. This one does send.
+    Swap(SwapArgs),
+}
+
+/// Arguments of `uropay send`.
+#[derive(Debug, Args)]
+pub struct SendArgs {
+    /// Recipient address with a valid EIP-55 checksum.
+    #[arg(long)]
+    pub to: String,
+    /// Amount in whole tokens, e.g. `10` or `1.5`.
+    #[arg(long)]
+    pub amount: String,
+    /// Token to send: `USDC` (default) or `ETH`.
+    #[arg(long, default_value = "usdc")]
+    pub token: String,
+}
+
+/// Arguments of `uropay swap`.
+#[derive(Debug, Args)]
+pub struct SwapArgs {
+    /// Exact amount sold, in whole tokens.
+    #[arg(long)]
+    pub amount: String,
+    /// Token sold: `ETH` (default) or `USDC`.
+    #[arg(long, default_value = "eth")]
+    pub from: String,
+    /// Token bought: `USDC` (default) or `ETH`.
+    #[arg(long, default_value = "usdc")]
+    pub to: String,
 }
 
 /// Arguments of `uropay quote`.
@@ -175,6 +207,35 @@ mod tests {
                 assert_eq!(args.to, "eth");
             }
             other => panic!("expected a quote command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_and_swap_take_their_arguments() {
+        let cli = Cli::try_parse_from([
+            "uropay",
+            "send",
+            "--to",
+            "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+            "--amount",
+            "1.5",
+        ])
+        .expect("send");
+        match cli.command {
+            Some(Command::Send(args)) => {
+                assert_eq!(args.amount, "1.5");
+                assert_eq!(args.token, "usdc");
+            }
+            other => panic!("expected send, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["uropay", "swap", "--amount", "0.01"]).expect("swap");
+        match cli.command {
+            Some(Command::Swap(args)) => {
+                assert_eq!(args.from, "eth");
+                assert_eq!(args.to, "usdc");
+            }
+            other => panic!("expected swap, got {other:?}"),
         }
     }
 

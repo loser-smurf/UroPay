@@ -5,6 +5,7 @@ members = [
     "crates/uropay-signer",
     "crates/uropay-chain",
     "crates/uropay-uniswap",
+    "crates/uropay-policy",
     "apps/uropay",
 ]
 # Compile-only probes: их не собирает общий прогон и не тянет CI
@@ -23,6 +24,7 @@ uropay-core = { path = "crates/uropay-core" }
 uropay-signer = { path = "crates/uropay-signer" }
 uropay-chain = { path = "crates/uropay-chain" }
 uropay-uniswap = { path = "crates/uropay-uniswap" }
+uropay-policy = { path = "crates/uropay-policy" }
 
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -34,6 +36,7 @@ tempfile = "3.27"
 zeroize = { version = "1.8", features = ["derive"] }
 thiserror = "2.0"
 tracing = "0.1"
+fs2 = "0.4"
 tokio = { version = "1.40", features = ["rt", "macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

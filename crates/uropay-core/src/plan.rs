@@ -20,13 +20,13 @@
 
 use std::fmt;
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{keccak256, Address, U256};
 
 use crate::address::Recipient;
 use crate::chain::ChainId;
 use crate::error::{Error, Result};
 use crate::money::TokenAmount;
-use crate::op::TransferAction;
+use crate::op::{OperationId, TransferAction};
 use crate::token::Token;
 
 /// Gas used by a plain ETH transfer: no calldata, no contract, exactly 21000.
@@ -37,6 +37,11 @@ pub const ETH_TRANSFER_GAS: u64 = 21_000;
 /// A worst-case `transfer` to a fresh holder is ~51k; 65k leaves headroom. Overpaying on
 /// the ceiling is cheaper than a revert, and the receipt refunds what was not used.
 pub const ERC20_TRANSFER_GAS: u64 = 65_000;
+
+/// Longest life a transfer plan may have: five minutes.
+///
+/// Balances, fees and the nonce move; a plan older than that is not what the user saw.
+pub const MAX_TRANSFER_LIFETIME_SECS: u64 = 300;
 
 /// 4-byte selector of `transfer(address,uint256)`.
 ///
@@ -58,6 +63,8 @@ pub struct ChainSnapshot {
     pub max_fee_per_gas: U256,
     /// EIP-1559 tip per gas.
     pub max_priority_fee_per_gas: U256,
+    /// Unix time the plan is built at.
+    pub now_unix: u64,
 }
 
 /// A planned transfer. Immutable once built.
@@ -66,6 +73,7 @@ pub struct ChainSnapshot {
 /// saw it would be a plan the user did not authorize.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferPlan {
+    id: OperationId,
     chain: ChainId,
     sender: Address,
     recipient: Recipient,
@@ -78,6 +86,8 @@ pub struct TransferPlan {
     fee_ceiling: U256,
     calldata: Vec<u8>,
     eth_value: U256,
+    created_at_unix: u64,
+    expires_at_unix: u64,
 }
 
 /// Builds a transfer plan, refusing anything that cannot be executed as asked.
@@ -146,7 +156,14 @@ pub fn plan_transfer(
         (transfer_calldata(action.to, amount), U256::ZERO)
     };
 
+    let expires_at_unix = snapshot
+        .now_unix
+        .checked_add(MAX_TRANSFER_LIFETIME_SECS)
+        .ok_or(Error::Overflow)?;
+    let id = derive_id(sender, &action, snapshot.nonce, expires_at_unix);
+
     Ok(TransferPlan {
+        id,
         chain: snapshot.chain,
         sender,
         recipient: action.to,
@@ -159,7 +176,34 @@ pub fn plan_transfer(
         fee_ceiling,
         calldata,
         eth_value,
+        created_at_unix: snapshot.now_unix,
+        expires_at_unix,
     })
+}
+
+/// Operation ID derived from the plan's own immutable parameters.
+///
+/// Deterministic, not random: two plans with the same sender, recipient, amount, token,
+/// nonce and expiry are identical on chain, so they get the same ID. The nonce is what
+/// makes it unique in practice, exactly as it does for a transaction hash.
+fn derive_id(
+    sender: Address,
+    action: &TransferAction,
+    nonce: u64,
+    expires_at_unix: u64,
+) -> OperationId {
+    let mut material = Vec::with_capacity(20 + 20 + 8 + 32 + 8 + 8);
+    material.extend_from_slice(sender.as_slice());
+    material.extend_from_slice(action.to.address().as_slice());
+    material.extend_from_slice(action.token.symbol().as_bytes());
+    material.extend_from_slice(&action.amount.base_units().to_be_bytes::<32>());
+    material.extend_from_slice(&nonce.to_be_bytes());
+    material.extend_from_slice(&expires_at_unix.to_be_bytes());
+
+    let digest = keccak256(&material);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    OperationId::from_bytes(id)
 }
 
 /// Gas ceiling for a transfer of `token`.
@@ -173,6 +217,30 @@ pub const fn gas_limit(token: Token) -> u64 {
 }
 
 impl TransferPlan {
+    /// Unique ID of this plan.
+    #[must_use]
+    pub const fn id(&self) -> OperationId {
+        self.id
+    }
+
+    /// When this plan stops being current.
+    #[must_use]
+    pub const fn expires_at_unix(&self) -> u64 {
+        self.expires_at_unix
+    }
+
+    /// When this plan was built.
+    #[must_use]
+    pub const fn created_at_unix(&self) -> u64 {
+        self.created_at_unix
+    }
+
+    /// Whether the plan is expired at `now_unix`.
+    #[must_use]
+    pub const fn is_expired(&self, now_unix: u64) -> bool {
+        now_unix >= self.expires_at_unix
+    }
+
     /// Network this plan is bound to.
     #[must_use]
     pub const fn chain(&self) -> ChainId {
@@ -275,7 +343,7 @@ mod tests {
 
     use super::{
         gas_limit, plan_transfer, ChainSnapshot, ERC20_TRANSFER_GAS, ETH_TRANSFER_GAS,
-        TRANSFER_SELECTOR,
+        MAX_TRANSFER_LIFETIME_SECS, TRANSFER_SELECTOR,
     };
     use crate::address::Recipient;
     use crate::error::Error;
@@ -319,6 +387,7 @@ mod tests {
             nonce: 7,
             max_fee_per_gas: U256::from(MAX_FEE_PER_GAS),
             max_priority_fee_per_gas: U256::from(1u64),
+            now_unix: 1_700_000_000,
         }
     }
 
@@ -550,5 +619,45 @@ mod tests {
     fn gas_limits_are_the_documented_constants() {
         assert_eq!(gas_limit(Token::Eth), 21_000);
         assert_eq!(gas_limit(Token::Usdc), 65_000);
+    }
+
+    #[test]
+    fn the_id_is_stable_and_changes_with_the_nonce() {
+        let amount = usdc(10_000_000);
+        let first = plan_transfer(
+            action(Token::Usdc, amount),
+            sender(),
+            &snapshot(usdc(10_000_000), eth_wei(1_000_000_000_000_000_000)),
+        )
+        .expect("plan");
+        let second = plan_transfer(
+            action(Token::Usdc, amount),
+            sender(),
+            &snapshot(usdc(10_000_000), eth_wei(1_000_000_000_000_000_000)),
+        )
+        .expect("plan");
+        assert_eq!(first.id(), second.id(), "same inputs, same id");
+
+        let mut other = snapshot(usdc(10_000_000), eth_wei(1_000_000_000_000_000_000));
+        other.nonce = 8;
+        let third = plan_transfer(action(Token::Usdc, amount), sender(), &other).expect("plan");
+        assert_ne!(first.id(), third.id(), "the nonce must change the id");
+    }
+
+    #[test]
+    fn the_plan_expires_after_five_minutes() {
+        let plan = plan_transfer(
+            action(Token::Usdc, usdc(10_000_000)),
+            sender(),
+            &snapshot(usdc(10_000_000), eth_wei(1_000_000_000_000_000_000)),
+        )
+        .expect("plan");
+
+        assert_eq!(
+            plan.expires_at_unix(),
+            plan.created_at_unix() + MAX_TRANSFER_LIFETIME_SECS
+        );
+        assert!(!plan.is_expired(plan.expires_at_unix() - 1));
+        assert!(plan.is_expired(plan.expires_at_unix()));
     }
 }

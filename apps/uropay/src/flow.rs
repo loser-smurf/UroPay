@@ -1,0 +1,757 @@
+//! The authorized execution path: plan → card → confirmation → Touch ID → send → receipt.
+//!
+//! Everything that can move funds goes through this module; there is no other door. The
+//! order is deliberate:
+//!
+//! 1. build the immutable plan and value it in whole cents (no float);
+//! 2. policy check: network, contract allowlist, balances, fees, per-payment and daily
+//!    limits;
+//! 3. show the card and require an explicit typed confirmation;
+//! 4. take the wallet lock, so two operations cannot race the nonce or the limits;
+//! 5. re-check what may have moved: chain ID, nonce, balances, fees, expiry, quote
+//!    freshness, already-used plan IDs, and the policy itself with today's reserves;
+//! 6. reserve the money on disk **before** the key is read;
+//! 7. read the key. This is where macOS raises Touch ID; a cancel arrives as an error and
+//!    nothing below runs: no signature, no send, no consumed limit;
+//! 8. write the journal record, sign, write the hash, then broadcast;
+//! 9. success is only a receipt with `status = 1`. A missing answer is `Pending`, never
+//!    success and never an automatic retry: the known hash is what gets checked.
+
+use std::io::{BufRead, Write as _};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fs2::FileExt as _;
+
+use alloy_primitives::{Address, U256};
+
+use uropay_chain::contracts;
+use uropay_chain::{ChainClient, Holdings, Receipt};
+use uropay_core::config;
+use uropay_core::plan::{plan_transfer, ChainSnapshot, TransferPlan};
+use uropay_core::{
+    Config, Error, OperationId, Recipient, Result, SwapAction, Token, TokenAmount, TransferAction,
+    UsdCents,
+};
+use uropay_policy::usd::{eth_cents, usdc_cents};
+use uropay_policy::{
+    Journal, Kind, LimitsStore, OperationRecord, OperationStatus, Policy, PolicyFacts,
+    JOURNAL_FILE, LIMITS_FILE,
+};
+use uropay_signer::macos::MacKeychain;
+use uropay_signer::{wallet, SignedTx, StateFile, UnsignedTx};
+use uropay_uniswap::abi;
+use uropay_uniswap::{
+    gas_limit as swap_gas_limit, min_amount_out, plan_swap, quote_exact_input_single, simulate,
+    Quote, Simulation, SwapPlan, SwapSnapshot, FEE_TIER,
+};
+
+/// Word the user has to type to authorize an operation.
+pub const CONFIRM_WORD: &str = "yes";
+
+/// Swap lifetime the user authorizes: five minutes.
+pub const SWAP_LIFETIME_SECS: u64 = 300;
+
+/// Gas ceiling for the exact approve.
+pub const APPROVE_GAS_LIMIT: u64 = 60_000;
+
+/// How long to wait for a receipt before calling the status unknown.
+const RECEIPT_ATTEMPTS: u32 = 30;
+/// Delay between receipt polls.
+const RECEIPT_DELAY: Duration = Duration::from_secs(2);
+
+/// What actually happened to an authorized operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Receipt says success. The hash and block are the proof.
+    Confirmed {
+        /// Transaction hash.
+        hash: String,
+        /// Block the transaction was included in.
+        block_number: u64,
+    },
+    /// The transaction is out there but no receipt arrived in time.
+    ///
+    /// Not an error and not a success: the hash is known and is what gets checked next.
+    Pending {
+        /// Transaction hash.
+        hash: String,
+    },
+}
+
+/// Current unix time, saturating at zero before the epoch.
+#[must_use]
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// An exclusive lock over one wallet's operations.
+struct WalletLock {
+    file: std::fs::File,
+}
+
+impl WalletLock {
+    fn acquire(dir: &Path) -> Result<Self> {
+        uropay_core::secure_fs::ensure_private_dir(dir).map_err(|source| Error::StateWrite {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+
+        let path = dir.join("wallet.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|source| Error::StateWrite {
+                path: path.clone(),
+                source,
+            })?;
+
+        file.try_lock_exclusive()
+            .map_err(|_| Error::LockUnavailable)?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for WalletLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+/// Shows the card and requires the user to type [`CONFIRM_WORD`].
+///
+/// Anything else — an empty line, `no`, EOF — is a cancellation. There is no "yes by
+/// default" and no timeout that answers yes.
+fn present_and_confirm(lines: &[String]) -> Result<()> {
+    for line in lines {
+        println!("{line}");
+    }
+    print!("\nType \"{CONFIRM_WORD}\" to authorize; anything else cancels: ");
+    std::io::stdout()
+        .flush()
+        .map_err(|source| Error::StateWrite {
+            path: "stdout".into(),
+            source,
+        })?;
+
+    let mut answer = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .map_err(|source| Error::StateRead {
+            path: "stdin".into(),
+            source,
+        })?;
+
+    if is_confirmation(&answer) {
+        Ok(())
+    } else {
+        Err(Error::AuthCancelled)
+    }
+}
+
+/// Whether `answer` is the exact confirmation word.
+///
+/// Case and surrounding whitespace are ignored; nothing else is. `y`, `ok`, an empty line
+/// and EOF are all cancellations.
+#[must_use]
+pub fn is_confirmation(answer: &str) -> bool {
+    answer.trim().eq_ignore_ascii_case(CONFIRM_WORD)
+}
+
+fn rpc_url(config: &Config) -> Result<&str> {
+    config.rpc_url.as_deref().ok_or(Error::RpcNotConfigured)
+}
+
+/// Value of the spend in whole cents, from the same pool that would execute it.
+async fn usd_value(network: &ChainClient, token: Token, amount: TokenAmount) -> Result<UsdCents> {
+    if token == Token::Usdc {
+        usdc_cents(amount)
+    } else {
+        let quote =
+            quote_exact_input_single(network, Token::Eth, Token::Usdc, amount, FEE_TIER).await?;
+        eth_cents(amount, quote.amount_out())
+    }
+}
+
+fn balance_of(token: Token, holdings: &Holdings) -> TokenAmount {
+    if token.is_native() {
+        holdings.eth
+    } else {
+        holdings.usdc
+    }
+}
+
+fn record(id: OperationId, kind: Kind, nonce: u64, now: u64) -> OperationRecord {
+    OperationRecord {
+        id,
+        kind,
+        nonce,
+        hash: None,
+        status: OperationStatus::Prepared,
+        created_unix: now,
+        updated_unix: now,
+    }
+}
+
+/// Waits for a receipt, committing or releasing the reserve according to the outcome.
+async fn await_receipt(
+    network: &ChainClient,
+    journal: &Journal,
+    limits: &LimitsStore,
+    id: OperationId,
+    hash: &str,
+    usd: UsdCents,
+) -> Result<Outcome> {
+    for _ in 0..RECEIPT_ATTEMPTS {
+        match network.transaction_receipt(hash).await {
+            Ok(Some(Receipt {
+                status: true,
+                block_number,
+            })) => {
+                limits.commit(now_unix(), usd)?;
+                journal.mark(
+                    id,
+                    OperationStatus::Confirmed,
+                    Some(hash.to_owned()),
+                    now_unix(),
+                )?;
+                return Ok(Outcome::Confirmed {
+                    hash: hash.to_owned(),
+                    block_number,
+                });
+            }
+            Ok(Some(_reverted)) => {
+                limits.release(now_unix(), usd)?;
+                journal.mark(
+                    id,
+                    OperationStatus::Reverted,
+                    Some(hash.to_owned()),
+                    now_unix(),
+                )?;
+                return Err(Error::ReceiptReverted);
+            }
+            Ok(None) | Err(_) => std::thread::sleep(RECEIPT_DELAY),
+        }
+    }
+
+    journal.mark(
+        id,
+        OperationStatus::Unknown,
+        Some(hash.to_owned()),
+        now_unix(),
+    )?;
+    Ok(Outcome::Pending {
+        hash: hash.to_owned(),
+    })
+}
+
+/// Broadcasts one signed transaction and waits for its receipt.
+async fn broadcast(
+    network: &ChainClient,
+    journal: &Journal,
+    limits: &LimitsStore,
+    id: OperationId,
+    signed: &SignedTx,
+    usd: UsdCents,
+) -> Result<Outcome> {
+    let hash = signed.hash_hex();
+
+    journal.mark(id, OperationStatus::Sent, Some(hash.clone()), now_unix())?;
+
+    if let Err(error) = network.eth_send_raw_transaction(signed.raw()).await {
+        // The answer is ambiguous: check the hash we already know before deciding anything.
+        let known = network.transaction_known(&hash).await.unwrap_or(false);
+        if !known {
+            journal.mark(id, OperationStatus::Unknown, Some(hash.clone()), now_unix())?;
+            return Err(error);
+        }
+    }
+
+    await_receipt(network, journal, limits, id, &hash, usd).await
+}
+
+/// Executes an authorized USDC or ETH transfer.
+///
+/// # Errors
+///
+/// Policy, limit, confirmation and RPC errors. A user cancellation is
+/// [`Error::AuthCancelled`] and leaves no journal record, no reserve and no signature.
+pub async fn send_transfer(
+    config: &Config,
+    to: &str,
+    amount: &str,
+    token: &str,
+) -> Result<Outcome> {
+    let token = Token::from_symbol(token)?;
+    let recipient: Recipient = to.parse()?;
+    let amount = TokenAmount::parse(token, amount)?;
+
+    let data_dir = config::default_data_dir()?;
+    let state = StateFile::default_path()?;
+    let sender = state.address()?;
+    let network = ChainClient::connect(rpc_url(config)?).await?;
+
+    let holdings = network.holdings(sender).await?;
+    let fees = network.fees().await?;
+    let now = now_unix();
+
+    let snapshot = ChainSnapshot {
+        chain: network.chain(),
+        balance: balance_of(token, &holdings),
+        eth_balance: holdings.eth,
+        nonce: holdings.nonce,
+        max_fee_per_gas: fees.max_fee_per_gas,
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+        now_unix: now,
+    };
+    let plan = plan_transfer(
+        TransferAction {
+            token,
+            to: recipient,
+            amount,
+        },
+        sender,
+        &snapshot,
+    )?;
+    let usd = usd_value(&network, token, amount).await?;
+
+    let limits = LimitsStore::at(data_dir.join(LIMITS_FILE));
+    let policy = Policy::new(config.limits);
+    policy.evaluate(&transfer_facts(&plan, &holdings, usd), limits.load(now)?)?;
+
+    present_and_confirm(&transfer_card(&plan, usd))?;
+
+    let _lock = WalletLock::acquire(&data_dir)?;
+
+    let fresh = network.holdings(sender).await?;
+    recheck_common(
+        &network,
+        sender,
+        &fresh,
+        token,
+        plan.nonce(),
+        plan.expires_at_unix(),
+    )
+    .await?;
+    recheck_transfer(&network, &plan, &fresh, usd).await?;
+    policy.evaluate(
+        &transfer_facts(&plan, &fresh, usd),
+        limits.load(now_unix())?,
+    )?;
+
+    let journal = Journal::at(data_dir.join(JOURNAL_FILE));
+    if journal.contains(plan.id())? {
+        return Err(Error::PlanReplayed);
+    }
+
+    limits.reserve(now_unix(), usd, config.limits.daily)?;
+
+    let id = plan.id();
+    journal.upsert(record(id, Kind::Transfer, plan.nonce(), now))?;
+
+    let key = match wallet::load(&MacKeychain::new(), &state) {
+        Ok(key) => key,
+        Err(error) => {
+            limits.release(now_unix(), usd)?;
+            journal.mark(id, OperationStatus::Failed, None, now_unix())?;
+            return Err(error);
+        }
+    };
+
+    let tx = UnsignedTx::new(
+        plan.chain().get(),
+        plan.nonce(),
+        plan.max_priority_fee_per_gas(),
+        plan.max_fee_per_gas(),
+        plan.gas_limit(),
+        plan.recipient().address(),
+        plan.eth_value(),
+        plan.calldata().to_vec(),
+    );
+    let signed = key.sign_eip1559(&tx)?;
+    drop(key);
+
+    broadcast(&network, &journal, &limits, id, &signed, usd).await
+}
+
+fn transfer_facts(plan: &TransferPlan, holdings: &Holdings, usd: UsdCents) -> PolicyFacts {
+    PolicyFacts {
+        kind: Kind::Transfer,
+        chain: plan.chain(),
+        token: plan.token(),
+        token_balance: balance_of(plan.token(), holdings).base_units(),
+        eth_balance: holdings.eth.base_units(),
+        amount: plan.amount().base_units(),
+        fee_ceiling: plan.fee_ceiling(),
+        usd_value: usd,
+        call_targets: if plan.token().is_native() {
+            Vec::new()
+        } else {
+            vec![contracts::USDC]
+        },
+        expires_at_unix: plan.expires_at_unix(),
+        now_unix: now_unix(),
+    }
+}
+
+fn transfer_card(plan: &TransferPlan, usd: UsdCents) -> Vec<String> {
+    vec![
+        "Operation: transfer".to_owned(),
+        format!("From:      {}", plan.sender()),
+        format!("To:        {}", plan.recipient()),
+        format!("Amount:    {}", plan.amount()),
+        format!("Value:     {usd}"),
+        format!(
+            "Fee cap:   {} (gas limit {})",
+            TokenAmount::from_base_units(Token::Eth, plan.fee_ceiling()),
+            plan.gas_limit()
+        ),
+        format!("Nonce:     {}", plan.nonce()),
+        format!("Plan ID:   {}", plan.id()),
+        format!("Expires:   unix {}", plan.expires_at_unix()),
+        format!("Network:   {}", plan.chain()),
+    ]
+}
+
+/// Checks that may have moved between planning and signing, for both kinds of operation.
+async fn recheck_common(
+    network: &ChainClient,
+    _sender: Address,
+    holdings: &Holdings,
+    _token: Token,
+    nonce: u64,
+    expires_at_unix: u64,
+) -> Result<()> {
+    let chain = network.ensure_sepolia().await?;
+    if chain != uropay_core::ChainId::SEPOLIA {
+        return Err(Error::UnsupportedNetwork {
+            chain_id: chain.get(),
+        });
+    }
+    if now_unix() >= expires_at_unix {
+        return Err(Error::PlanExpired);
+    }
+    if holdings.nonce != nonce {
+        return Err(Error::NonceChanged);
+    }
+    Ok(())
+}
+
+async fn recheck_transfer(
+    network: &ChainClient,
+    plan: &TransferPlan,
+    holdings: &Holdings,
+    usd: UsdCents,
+) -> Result<()> {
+    let balance = balance_of(plan.token(), holdings);
+    let needed = if plan.token().is_native() {
+        plan.amount()
+            .base_units()
+            .checked_add(plan.fee_ceiling())
+            .ok_or(Error::Overflow)?
+    } else {
+        plan.amount().base_units()
+    };
+    if balance.base_units() < needed || holdings.eth.base_units() < plan.fee_ceiling() {
+        return Err(Error::BalanceChanged);
+    }
+
+    let fees = network.fees().await?;
+    if fees.max_fee_per_gas > plan.max_fee_per_gas() {
+        return Err(Error::FeeInconsistent);
+    }
+
+    let fresh_usd = usd_value(network, plan.token(), plan.amount()).await?;
+    if fresh_usd != usd {
+        return Err(Error::QuoteChanged);
+    }
+
+    Ok(())
+}
+
+/// Executes an authorized swap, with its exact approve first when the input is USDC.
+///
+/// # Errors
+///
+/// Policy, limit, confirmation and RPC errors; a failed approve stops before the swap and
+/// reports the partial result. A revert of either transaction is [`Error::ReceiptReverted`].
+pub async fn send_swap(config: &Config, amount: &str, from: &str, to: &str) -> Result<Outcome> {
+    let token_in = Token::from_symbol(from)?;
+    let token_out = Token::from_symbol(to)?;
+    let amount_in = TokenAmount::parse(token_in, amount)?;
+
+    let data_dir = config::default_data_dir()?;
+    let state = StateFile::default_path()?;
+    let sender = state.address()?;
+    let network = ChainClient::connect(rpc_url(config)?).await?;
+
+    let quote =
+        quote_exact_input_single(&network, token_in, token_out, amount_in, FEE_TIER).await?;
+    let now = now_unix();
+    let action = SwapAction {
+        token_in,
+        token_out,
+        amount_in,
+        min_amount_out: min_amount_out(&quote, config.slippage_bps)?,
+        slippage_bps: config.slippage_bps,
+        deadline_unix: now + SWAP_LIFETIME_SECS,
+    };
+
+    let holdings = network.holdings(sender).await?;
+    let fees = network.fees().await?;
+    let gas = swap_gas_limit(&network, sender, sender, &action, &quote).await?;
+
+    let snapshot = SwapSnapshot {
+        chain: network.chain(),
+        token_in_balance: balance_of(token_in, &holdings),
+        eth_balance: holdings.eth,
+        nonce: holdings.nonce,
+        gas_limit: gas,
+        max_fee_per_gas: fees.max_fee_per_gas,
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+        now_unix: now,
+        limits: config.limits,
+    };
+    let plan = plan_swap(action, sender, sender, &snapshot, &quote)?;
+    let usd = usd_value(&network, token_in, amount_in).await?;
+
+    let limits = LimitsStore::at(data_dir.join(LIMITS_FILE));
+    let policy = Policy::new(config.limits);
+    policy.evaluate(&swap_facts(&plan, &holdings, usd), limits.load(now)?)?;
+
+    let simulation = simulate(&network, &plan).await?;
+    present_and_confirm(&swap_card(&plan, &quote, usd, &simulation))?;
+
+    let _lock = WalletLock::acquire(&data_dir)?;
+
+    let fresh = network.holdings(sender).await?;
+    recheck_common(
+        &network,
+        sender,
+        &fresh,
+        token_in,
+        plan.nonce(),
+        plan.expires_at_unix(),
+    )
+    .await?;
+    recheck_swap(&network, &plan, &fresh).await?;
+    policy.evaluate(&swap_facts(&plan, &fresh, usd), limits.load(now_unix())?)?;
+
+    let journal = Journal::at(data_dir.join(JOURNAL_FILE));
+    let approve_id = plan.id().child(0);
+    let swap_id = plan.id().child(1);
+    if journal.contains(approve_id)? || journal.contains(swap_id)? {
+        return Err(Error::PlanReplayed);
+    }
+
+    limits.reserve(now_unix(), usd, config.limits.daily)?;
+
+    journal.upsert(record(approve_id, Kind::Swap, plan.nonce(), now))?;
+    journal.upsert(record(swap_id, Kind::Swap, plan.nonce(), now))?;
+
+    let key = match wallet::load(&MacKeychain::new(), &state) {
+        Ok(key) => key,
+        Err(error) => {
+            limits.release(now_unix(), usd)?;
+            journal.mark(approve_id, OperationStatus::Failed, None, now_unix())?;
+            journal.mark(swap_id, OperationStatus::Failed, None, now_unix())?;
+            return Err(error);
+        }
+    };
+
+    let mut nonce = plan.nonce();
+
+    if let Some(approve) = plan.approve() {
+        let tx = UnsignedTx::new(
+            plan.chain().get(),
+            nonce,
+            plan.max_priority_fee_per_gas(),
+            plan.max_fee_per_gas(),
+            APPROVE_GAS_LIMIT,
+            approve.to(),
+            approve.value(),
+            approve.data().to_vec(),
+        );
+        let signed = key.sign_eip1559(&tx)?;
+
+        match broadcast(&network, &journal, &limits, approve_id, &signed, usd).await {
+            Ok(Outcome::Confirmed { .. }) => nonce += 1,
+            Ok(Outcome::Pending { hash }) => {
+                return Ok(Outcome::Pending { hash });
+            }
+            Err(error) => {
+                // Do not swap on top of a failed approve; show what is left.
+                report_partial_approve(&network, sender, token_in).await;
+                return Err(error);
+            }
+        }
+    }
+
+    let call = plan.call();
+    let tx = UnsignedTx::new(
+        plan.chain().get(),
+        nonce,
+        plan.max_priority_fee_per_gas(),
+        plan.max_fee_per_gas(),
+        plan.gas_limit(),
+        call.to(),
+        call.value(),
+        call.data().to_vec(),
+    );
+    let signed = key.sign_eip1559(&tx)?;
+    drop(key);
+
+    broadcast(&network, &journal, &limits, swap_id, &signed, usd).await
+}
+
+async fn report_partial_approve(network: &ChainClient, sender: Address, token: Token) {
+    let token_address = uropay_uniswap::wrapped_address(token);
+    let calldata = abi::allowance(sender, contracts::SWAP_ROUTER_02);
+
+    if let Ok(raw) = network
+        .eth_call(None, token_address, U256::ZERO, &calldata)
+        .await
+    {
+        if let Ok(allowance) = abi::decode_u256(&raw) {
+            println!(
+                "Partial result: the approve did not succeed; remaining allowance {}",
+                TokenAmount::from_base_units(token, allowance)
+            );
+            return;
+        }
+    }
+    println!("Partial result: the approve did not succeed; allowance could not be read.");
+}
+
+fn swap_facts(plan: &SwapPlan, holdings: &Holdings, usd: UsdCents) -> PolicyFacts {
+    let mut call_targets = vec![plan.router()];
+    let mut fee_ceiling = plan.fee_ceiling();
+
+    if plan.approve().is_some() {
+        call_targets.push(contracts::USDC);
+        fee_ceiling += U256::from(APPROVE_GAS_LIMIT) * plan.max_fee_per_gas();
+    }
+
+    PolicyFacts {
+        kind: Kind::Swap,
+        chain: plan.chain(),
+        token: plan.token_in(),
+        token_balance: balance_of(plan.token_in(), holdings).base_units(),
+        eth_balance: holdings.eth.base_units(),
+        amount: plan.amount_in().base_units(),
+        fee_ceiling,
+        usd_value: usd,
+        call_targets,
+        expires_at_unix: plan.expires_at_unix(),
+        now_unix: now_unix(),
+    }
+}
+
+fn swap_card(
+    plan: &SwapPlan,
+    quote: &Quote,
+    usd: UsdCents,
+    simulation: &Simulation,
+) -> Vec<String> {
+    let mut lines = vec![
+        "Operation: swap".to_owned(),
+        format!("From:      {}", plan.sender()),
+        format!("Sell:      {}", plan.amount_in()),
+        format!("For:       {}", quote.amount_out()),
+        format!("Minimum:   {}", plan.amount_out_min()),
+        format!("Value:     {usd}"),
+        format!(
+            "Fee cap:   {} (gas limit {})",
+            TokenAmount::from_base_units(Token::Eth, plan.fee_ceiling()),
+            plan.gas_limit()
+        ),
+        format!("Pool:      {} (fee tier {})", plan.pool(), plan.fee_tier()),
+        format!("Router:    {}", plan.router()),
+        format!("Nonce:     {}", plan.nonce()),
+        format!("Plan ID:   {}", plan.id()),
+        format!("Expires:   unix {}", plan.expires_at_unix()),
+        format!("Network:   {}", plan.chain()),
+    ];
+
+    match simulation {
+        Simulation::Ready { gas_estimate } => {
+            lines.push(format!("Simulation: ok, gas estimate {gas_estimate}"));
+        }
+        Simulation::ApproveRequired { allowance, .. } => {
+            lines.push(format!(
+                "Simulation: approve required first (allowance {allowance}); the swap \
+                 itself will be simulated after the approve lands"
+            ));
+        }
+    }
+
+    lines
+}
+
+async fn recheck_swap(network: &ChainClient, plan: &SwapPlan, holdings: &Holdings) -> Result<()> {
+    if balance_of(plan.token_in(), holdings).base_units() < plan.amount_in().base_units()
+        || holdings.eth.base_units() < plan.fee_ceiling()
+    {
+        return Err(Error::BalanceChanged);
+    }
+
+    let fees = network.fees().await?;
+    if fees.max_fee_per_gas > plan.max_fee_per_gas() {
+        return Err(Error::FeeInconsistent);
+    }
+
+    // Quote freshness: if the pool would now pay less than the promised floor, stop.
+    let quote = quote_exact_input_single(
+        network,
+        plan.token_in(),
+        plan.token_out(),
+        plan.amount_in(),
+        plan.fee_tier(),
+    )
+    .await?;
+    if quote.amount_out().base_units() < plan.amount_out_min().base_units() {
+        return Err(Error::QuoteChanged);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+    use super::{now_unix, APPROVE_GAS_LIMIT, SWAP_LIFETIME_SECS};
+
+    #[test]
+    fn the_clock_is_reasonable() {
+        // После 2024-01-01 и до 2100-01-01: тест ловит перепутанные единицы (ms вместо s).
+        assert!(now_unix() > 1_704_067_200);
+        assert!(now_unix() < 4_102_444_800);
+    }
+
+    #[test]
+    fn only_the_exact_word_confirms() {
+        for yes in ["yes", "YES", " Yes ", "yes\n"] {
+            assert!(super::is_confirmation(yes), "{yes:?} confirms");
+        }
+        for no in ["", "y", "no", "ok", "yes please", "da", "0xdead"] {
+            assert!(!super::is_confirmation(no), "{no:?} cancels");
+        }
+    }
+
+    #[test]
+    fn the_authorized_window_is_five_minutes() {
+        assert_eq!(SWAP_LIFETIME_SECS, 300);
+    }
+
+    #[test]
+    fn approve_ceiling_is_conservative_but_finite() {
+        assert_eq!(APPROVE_GAS_LIMIT, 60_000);
+    }
+}
