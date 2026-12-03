@@ -60,11 +60,10 @@ fn the_real_keychain_stores_reads_and_deletes_the_wallet_item() {
         "the key read back must derive the same address"
     );
 
-    store.delete(TEST_ITEM).expect("delete from the real keychain");
+    store
+        .delete(TEST_ITEM)
+        .expect("delete from the real keychain");
     assert!(!store.exists(TEST_ITEM).expect("exists"));
     assert!(matches!(store.load(TEST_ITEM), Err(Error::KeyNotFound)));
-    assert!(matches!(
-        store.delete(TEST_ITEM),
-        Err(Error::KeyNotFound)
-    ));
+    assert!(matches!(store.delete(TEST_ITEM), Err(Error::KeyNotFound)));
 }
