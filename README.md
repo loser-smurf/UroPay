@@ -47,6 +47,12 @@ cargo run -q -- swap --amount 0.01                 # ETH → USDC: карточ�
 
 cargo run -q -- contacts --add Мария --address 0x…   # локальная адресная книга
 cargo run -q -- contacts --list
+cargo run -q -- contacts --import-macos              # opt-in: только имена и 0x-адреса
+cargo run -q -- portfolio                            # кеш сразу, возраст и stale
+cargo run -q -- portfolio --refresh                  # фоновое обновление с Sepolia
+cargo run -q -- tokens --list                        # встроенные и добавленные токены
+cargo run -q -- tokens --add 0x<contract>            # проверка контракта; риск unverified
+cargo run -q -- wallet --import-mnemonic             # BIP-39 из stdin, путь по умолчанию
 cargo run -q -- intent --response answer.json        # офлайн: валидация ответа модели → план
 cargo run -q -- voice --list-devices                 # микрофоны (без записи)
 cargo run -q -- voice --record-only                  # одна команда с микрофона, без Gemini
@@ -57,7 +63,7 @@ cargo run -q -- settings                             # RPC, slippage, лимит
 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace       # 283 теста, без сети, без Keychain и без микрофона
+cargo test --workspace       # 335 тестов, без сети, без Keychain и без микрофона
 cargo test -p uropay-signer --test keychain_live -- --ignored   # явно: реальный Keychain + Touch ID
 ```
 
@@ -203,6 +209,41 @@ slippage, дневной и разовый лимиты, локаль; про к
 installer и mock-состояния — P1 (7.2, 7.3, 7.9, 7.10) и не блокируют демо.
 
 Полный сценарий демо, негативные проверки и измерения — [docs/DEMO.md](docs/DEMO.md).
+
+## Портфолио, контакты, токены
+
+- **Портфолио.** `portfolio.json` (`0600`, атомарная запись) хранит последний успешный
+  снимок ETH/USDC, nonce и время. `uropay portfolio` печатает кеш сразу с возрастом и
+  пометкой `устарело/stale`; `--refresh` обновляет в фоне, сохраняет только успех и при
+  ошибке оставляет прежний баланс. Голосовая команда «баланс» (`balance`) читает кеш.
+- **Контакты.** `uropay contacts --add/--edit/--rename/--remove/--list`; имя сравнивается
+  без учёта регистра, два совпадения → выбор, ноль → отказ. `--import-macos` — opt-in:
+  JXA-скрипт к Contacts, только имя и строка `0x`+40 hex, без телефонов/почты/заметок,
+  существующие записи не перезаписываются; отказ Automation не ломает локальную книгу.
+- **Токены.** `uropay tokens --add <address>` проверяет `eth_getCode`, `symbol()`,
+  `name()`, `decimals()`, отказывает EOA, мусору, >24 decimals и коллизии с ETH/USDC.
+  Риск всегда `unverified` — комиссии, лимиты и обновляемость одним чтением не проверить;
+  «safe» не пишется. Пользовательские токены только для отображения: swap planner
+  принимает ETH/USDC.
+- **Ключ из фразы.** `uropay wallet --import-mnemonic [--derivation-path m/44'/60'/0'/0/0]`
+  читает фразу из stdin (эхо выключено), проверяет путь, производный ключ кладёт в Keychain
+  за Touch ID; фраза и seed не сохраняются и не логируются. Стандартный вектор:
+  `abandon … about` → `0x9858EfFD232B4033E47d90003D41EC34EcaEda94`.
+
+## Локализация и настройки
+
+EN/RU покрывают интерфейс, карточки, ответы, ошибки и уведомления (технические логи
+listener'а остаются английскими). `uropay settings --locale en|ru`, `--voice-device`,
+`--voice-responses on|off`, `--sound-ducking on|off`, `--slippage-bps`,
+`--per-payment-cents`, `--daily-cents`. Всё пишется в `config.json` `0600` и переживает
+перезапуск. Пользовательские лимиты могут быть только строже обязательных проверок: сеть,
+allowlist контрактов, nonce, балансы, газ и подтверждение от настроек не зависят.
+Звук приглушается на время записи и восстанавливается, если пользователь не менял
+громкость вручную; ошибка приглушения не фатальна.
+
+Партнёрские интеграции (ENSIP-25/26, ERC-8004, «governed smart account») проверены и **не
+интегрированы**: черновики, нет подтверждённых Sepolia-адресов, у governed smart account нет
+официальной спецификации. Причины — [docs/decisions/0012-partner-integrations.md](docs/decisions/0012-partner-integrations.md).
 
 ## Коды выхода
 

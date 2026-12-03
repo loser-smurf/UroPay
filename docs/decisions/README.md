@@ -39,3 +39,4 @@
 | `0009-intent-engine.md` | Intent Engine: недоверенный JSON, только аудио в Gemini, локальные контакты, ENS и перепроверка перед подписью |
 | `0010-voice-engine.md` | Voice Engine: отдельный процесс без ключа, границы 3 с/0,8 с/15 с, целочисленный VAD, фрейминг `URP1` |
 | `0011-operation-shell.md` | Оболочка операции: один вход в авторизацию, MVP-экран в терминале, настройки без секретов |
+| `0012-partner-integrations.md` | ENS Agent Identity (ENSIP-25/26, ERC-8004) и Governed Smart Account: проверено, не интегрировано — черновики и нет Sepolia-адресов |

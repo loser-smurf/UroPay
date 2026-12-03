@@ -1102,3 +1102,83 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
 - Задержки Gemini/исполнения — не измерены; обещать нечего.
 
 **Коммит:** см. следующий коммит в `git log`.
+
+---
+
+## 2026-12-03 — Этап 9 (P1 полностью, P2 частично)
+
+**Сделано**
+
+- **9.1** Новый крейт `uropay-portfolio`: `portfolio.json` (`0600`, atomic), `View` с
+  возрастом и `is_stale`, `CacheStore`, `fetch` и `refresh_in_background` на отдельном
+  потоке. `uropay portfolio` печатает кеш **до** сети, `--refresh` обновляет в фоне;
+  ошибка обновления не стирает последний известный баланс. Голосовая команда `balance`
+  (`Intent::Balance`) читает кеш, при пустом кеше — один live-запрос.
+- **9.2** `Book::set_address/rename/remove` с точным поиском без учёта регистра; CLI
+  `contacts --add/--edit/--rename/--remove/--list`; ровно одно действие за запуск.
+  macOS Contacts — opt-in `--import-macos`: JXA-скрипт, только `name` и значения, строго
+  `0x`+40 hex, без перезаписи локальных записей; отказ Automation — понятная ошибка,
+  локальная книга продолжает работать. Дубликаты и неоднозначности отклоняются.
+- **9.3** `i18n` EN/RU: карточки, статусы, подтверждение, ответы, ошибки (`Error::localized`)
+  и настройки. Настройки: `voice_device`, `voice_responses`, `sound_ducking` в
+  `config.json` `0600` с `serde(default)` (старые файлы читаются), CLI-флаги
+  `--voice-device/--clear-voice-device/--voice-responses/--sound-ducking`; выбор микрофона
+  из настроек применяется в `voice`/`app`. Пользовательские лимиты только строже:
+  обязательные проверки политики от настроек не зависят.
+- **9.4** `uropay tokens --add/--list/--remove`: `crates/uropay-chain::erc20` читает
+  `eth_getCode`, `symbol()`, `name()`, `decimals()` (ABI string + bytes32 fallback);
+  `CustomToken` в `tokens.json` (`0600`, atomic) с риском всегда `unverified`; отказ на
+  EOA, мусор, >24 decimals, коллизию с ETH/USDC/другим токеном 6 decimals. Пользовательские
+  токены только для отображения, swap planner принимает ETH/USDC.
+- **9.6** `uropay_signer::mnemonic`: BIP-39/BIP-32 через `alloy-signer-local`
+  (`coins-bip39`/`coins-bip32`), валидация пути, `Zeroizing` фраза, без сохранения и
+  логирования; `uropay wallet --import-mnemonic [--derivation-path]` читает фразу из stdin
+  с выключенным эхом, кладёт только производный ключ в Keychain.
+- **9.9** ADR 0012: ENSIP-25/26 — черновики; ERC-8004 на Sepolia официально не подтверждён;
+  «Governed Smart Account» официальной спецификации не имеет. Ничего не интегрировано,
+  Sepolia не менялась; код не писался на основе предположений.
+
+**Не реализовано (честно, P2)**
+
+- **9.5** exact output, multi-hop, дополнительные стейблкоины. Причина: меняется смысл
+  авторизации (`amountInMaximum`, частичное исполнение), нужны проверенные Sepolia-адреса;
+  выдумывать адреса нельзя. Карточка и текущий direct-pool путь не тронуты.
+- **9.7** приглушение есть (`sound`, системный output volume через `osascript`, восстановление
+  только при отсутствии ручного изменения, настройка, ошибки не фатальны), но это не прямой
+  CoreAudio HAL/per-device ducking и нет реакции на смену устройства.
+- **9.8** локализованные статусы и карточка есть; графического окна, анимаций и menu bar нет.
+
+**Проверки**
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok, 0 предупреждений |
+| `cargo test --workspace` | **335 passed, 7 ignored** (portfolio 7, mnemonic 4, erc20 4, custom 4, repo_hygiene 5) |
+| `uropay portfolio` (кеша нет) | `Кеша балансов ещё нет…`, exit 0 |
+| `uropay portfolio --refresh` (Sepolia) | кеш → фоновое обновление → `ETH 63.36409920736518547`, `USDC 2818.21599`, nonce 0, `обновлено 0 с назад`, exit 0 |
+| `uropay tokens --list` | ETH/USDC как `built-in` |
+| `uropay tokens --add 0x1c7D…7238` (USDC) | `financial: неизвестный токен`, exit 2 |
+| `uropay tokens --add 0x1234` | `security: неверный адрес Ethereum`, exit 3 |
+| русская ошибка | `uropay: financial: платёж превышает лимит на операцию` |
+| `cargo test -p uropay-signer --lib mnemonic` | 4 passed: вектор `abandon…about` → `0x9858…da94`, k=2 → `0x2B5A…D6cF`, плохая фраза без эха, пути |
+
+**Найдено**
+
+- `Labels::$not_signed` и `on_off` сначала были объявлены и не использованы — clippy поймал;
+  подпись карточки переведена на общую таблицу, дубли строк убраны.
+- `.gitignore` теперь закрывает `*.ogg/*.webm/*.pcm/*.raw` и `limits.json`/`operations.json`/
+  `contacts.json`; тест гигиены поймал отсутствие.
+- Тест «нет второй двери» дважды находил сам себя в `wallet_cmd`; маркеры разбиты через
+  `concat!`.
+- `Address::from_str` не даёт `uropay_core::Error`; в CLI оставлен только
+  `uropay_core::address::parse`.
+
+**Не проверялось**
+
+- **Реальный импорт macOS Contacts** и ввод BIP-39 на живой Keychain: нужны TCC/Automation и
+  Touch ID на машине разработчика (`contacts --import-macos`, `wallet --import-mnemonic`).
+- **9.5/9.7/9.8** — частично/не реализовано, отмечено открытым в ROADMAP; критерий подачи
+  не блокируют.
+
+**Коммит:** см. следующий коммит в `git log`.
