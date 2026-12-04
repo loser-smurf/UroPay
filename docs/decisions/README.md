@@ -40,3 +40,7 @@
 | `0010-voice-engine.md` | Voice Engine: отдельный процесс без ключа, границы 3 с/0,8 с/15 с, целочисленный VAD, фрейминг `URP1` |
 | `0011-operation-shell.md` | Оболочка операции: один вход в авторизацию, MVP-экран в терминале, настройки без секретов |
 | `0012-partner-integrations.md` | ENS Agent Identity (ENSIP-25/26, ERC-8004) и Governed Smart Account: проверено, не интегрировано — черновики и нет Sepolia-адресов |
+| `0013-menubar-settings-window.md` | Menu bar и окно настроек на eframe: два процесса, ключи только на запись, подкоманда `uropay menubar` |
+| `0014-voice-in-settings-window.md` | Выбор микрофона, тест (уровни без Gemini) и распознавание команды в окне настроек через общий путь `voice.rs`, без плана и подписи |
+| `0015-transcript-in-recognition-test.md` | Расшифровка сказанного в окне: отдельный запрос Gemini со своей схемой, очистка и `Transcript` с скрытым `Debug`; намерение не затрагивает |
+| `0016-signed-app-bundle.md` | Подписанный `UroPay.app` (Apple Development + профиль) для data-protection keychain с Touch ID; `scripts/build_app.sh` |

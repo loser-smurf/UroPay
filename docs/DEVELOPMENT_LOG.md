@@ -1182,3 +1182,187 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
   не блокируют.
 
 **Коммит:** см. следующий коммит в `git log`.
+
+## 2026-12-04 — Этап 7.2 (частично) и 7.8: строка меню и окно настроек на eframe
+
+Задание: `docs/prompts/008-menubar.md`. Решение: ADR 0013.
+
+**Сделано**
+
+- `uropay menubar` (`apps/uropay/src/menubar/`): значок в строке меню через `tray-icon` 0.24
+  в цикле `winit` 0.30 с `ActivationPolicy::Accessory` (без Dock-иконки, без `unsafe`);
+  шаблонная иконка «U» рисуется кодом; один экземпляр — `flock` на `menubar.lock`.
+  Меню: «UroPay · Sepolia», «Настройки и ключи…», «Выйти». EN/RU из `config.json`.
+- `uropay menubar --window`: окно eframe 0.32 отдельным процессом. Состояние (адрес, ключи
+  `exists`, RPC), импорт кошелька (hex-ключ или сид-фраза + путь) через `wallet::import`,
+  ключ Gemini через `KeychainStore::store`/`delete`, RPC/slippage/лимиты/язык/голос через
+  `Config::save`. Поля секретов — password над `Zeroizing<String>`, после использования
+  буфер стирается, состояние поля egui удаляется; Keychain-работа в рабочем потоке.
+- Лимиты из долларов в центы — `menubar::usd::parse_cents`, без `f64`; отказ на `15.555`,
+  `1e3`, `1,000`, `-1` и т. п.
+- Фичи eframe: только `default_fonts`, `glow`; `persistence` и `accesskit` выключены.
+
+**Найдено**
+
+- Первая версия была отдельным крейтом `apps/uropay-menubar` — её поймал
+  `only_the_app_depends_on_the_signer`. Тест не ослаблялся, UI перенесён в `apps/uropay`.
+- **Падающие тесты, не связанные с этой работой:** на чистом снимке `HEAD` (`cfe3a0c`,
+  `git archive` во временный каталог) `cargo test -p uropay-voice` даёт 14 passed,
+  **3 failed**: `frame::tests::wav_header_is_exact` (проверяет `wav[48..50]` — это третий
+  сэмпл `256`, а не `-1`; ошибка в самом тесте), `recorder::tests::speech_starts_and_trailing_silence_ends_the_command`,
+  `recorder::tests::the_start_timeout_counts_only_silence`. Запись этапа 9 («335 passed»)
+  этому противоречит. Не исправлялось — вне задачи, ждёт решения разработчика.
+
+**Проверки**
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok, 0 предупреждений |
+| `cargo test --workspace` | 341 passed, **3 failed** (`uropay-voice`, были до изменений), 7 ignored |
+| `cargo test -p uropay menubar` | 6 passed |
+| `uropay menubar` | процесс работает, в логе ошибок нет |
+| второй `uropay menubar` | «another menu-bar instance is running», exit 0 |
+| `uropay menubar --window` | процесс работает, в логе ошибок нет |
+
+**Не проверялось**
+
+- Вид значка и окна: скриншот из терминала агента чёрный (нет Screen Recording), запрос к
+  System Events отклонён (нет Accessibility). Визуальная проверка — за разработчиком.
+- Реальный импорт ключа и Touch ID из окна, сохранение ключа Gemini — нужны ключи
+  разработчика; агент секреты не вводил.
+- Вставка `⌘V` в поле: `arboard` в сборке есть, руками не проверено.
+
+**Коммит:** не сделан, ждёт разрешения разработчика.
+
+## 2026-12-04 — Окно настроек: микрофон, тест микрофона, распознавание команды
+
+Задание: `docs/prompts/009-menubar-voice.md`. Решение: ADR 0014.
+
+**Сделано**
+
+- `apps/uropay/src/voice.rs` разложен на общие функции: `list_devices`, `record` (колбэк
+  событий listener'а), `understand`, `recognize` / `capture_intent_reporting`,
+  `cancel_current` (его же вызывает Ctrl-C). `Recording::duration_ms`, `Recording::levels`
+  — целочисленные пик/RMS в процентах. `uropay voice`/`app` идут теми же функциями.
+- Окно: раздел «Микрофон и голос» — выпадающий список (по умолчанию + устройства от
+  listener'а, «Обновить»), «Проверить микрофон» (без Gemini), «Распознать команду»
+  (Gemini → строгий `Intent` → одна строка, без плана), живой статус по событиям listener'а,
+  «Отмена». `voice_device` сохраняется вместе с настройками по правилу CLI.
+- Ошибки в окне — `Error::localized` (EN/RU) вместо английского `Display`.
+
+**Найдено**
+
+- Ожидание в новом тесте уровней было неверным (10 %): `isqrt(32767²/100) = 3276` →
+  9,997 % → 9 при целочисленном делении. Исправлено ожидание, не код.
+
+**Проверки**
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok |
+| `cargo test --workspace --no-fail-fast` | 344 passed, **3 failed** (те же `uropay-voice`, падают и на чистом `HEAD`), 8 ignored |
+| `uropay voice --list-devices` (после рефакторинга) | 3 устройства, exit 0 |
+| `uropay menubar --window` (новая сборка) | процесс работает, лог пуст, listener после перечисления устройств завершился |
+
+**Не проверялось**
+
+- Запись и уровни на живом голосе, распознавание через Gemini, Touch ID для ключа Gemini,
+  отмена во время записи — нужен голос разработчика и ключ Gemini.
+- Вид раздела в окне — скриншоты агенту недоступны (нет Screen Recording).
+
+**Коммит:** не сделан, ждёт разрешения разработчика.
+
+## 2026-12-04 — Расшифровка сказанного в тесте распознавания
+
+Задание: `docs/prompts/010-transcript.md`. Решение: ADR 0015.
+
+**Сделано**
+
+- `uropay-intent`: `Client::transcribe` — отдельный запрос с фиксированным промптом и схемой
+  `{"transcript": STRING}`; `parse_transcript` принимает ровно одно поле; `Transcript`
+  (`from_untrusted`: `scrub`, схлопывание пробелов, ≤ 200 символов; `Debug` = `<transcript>`).
+  Общая отправка вынесена в `post`, проверка аудио — в `check_audio`; поведение
+  `understand` не изменилось.
+- `voice::recognize` → `Recognition { transcript, intent }`: один `load` ключа, оба
+  запроса через `tokio::join!`.
+- Окно: «Вы сказали: «…»», «Понято как: …» / «Не понято как команда: …»; каждая половина
+  с собственной ошибкой.
+
+**Проверки**
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok |
+| `cargo test --workspace --no-fail-fast` | 347 passed, **3 failed** (те же `uropay-voice`, были до изменений), 8 ignored |
+| `uropay menubar --window` (новая сборка) | процесс работает, лог пуст |
+
+**Не проверялось**
+
+- Живой запрос расшифровки к Gemini и качество распознавания фразы «переведи виталику
+  10 долларов» — нужны голос и ключ Gemini разработчика.
+
+**Коммит:** не сделан, ждёт разрешения разработчика.
+
+## 2026-12-04 — Keychain -34018 и подписанный UroPay.app
+
+Задание: `docs/prompts/011-signed-app.md`. Решение: ADR 0016.
+
+**Найдено**
+
+- Сохранение ключа Gemini из окна: `keychain operation failed: security framework status
+  -34018` (`errSecMissingEntitlement`). `codesign -dv target/debug/uropay`:
+  `Signature=adhoc`, `TeamIdentifier=not set`, entitlements нет. Items с
+  `SecAccessControl` требуют data-protection keychain → нужна подпись командой и профиль.
+  Это открытый вопрос ADR 0006; ни запись ключа кошелька, ни запись ключа Gemini на этой
+  машине до сих пор не проходили.
+- На машине есть сертификат Apple Development; macOS-профиля подготовки нет (есть только
+  `.mobileprovision`).
+
+**Сделано**
+
+- `MacKeychain`: store/load/delete — `use_protected_keychain`, exists —
+  `ignore_legacy_keychains`; `-34018` → `KeychainFailed` с указанием на
+  `scripts/build_app.sh`.
+- `scripts/build_app.sh`: release-сборка, `UroPay.app` (`LSUIElement`,
+  `NSMicrophoneUsageDescription`, `voice-listener` внутри, `embedded.provisionprofile`),
+  entitlements только из разрешённого профилем, подпись Apple Development, `codesign
+  --verify --deep --strict`; поиск профиля по платформе, App ID и UDID этого Mac.
+- `uropay` из `*.app/Contents/MacOS/` без команды стартует `menubar`.
+
+**Проверки**
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok |
+| `cargo test --workspace --no-fail-fast` | 349 passed, **3 failed** (те же `uropay-voice`, были до изменений), 8 ignored |
+| `bash -n scripts/build_app.sh` | ok |
+| `scripts/build_app.sh` | exit 1: «no macOS development provisioning profile for com.uropay.app…» — ожидаемо, профиля нет |
+| ad-hoc бандл во временной папке, запуск `Contents/MacOS/uropay` без аргументов | стартует меню; при уже запущенном — «another menu-bar instance is running», exit 0 |
+| `target/release/uropay` без аргументов из терминала | печатает конфигурацию, как раньше |
+
+**Не проверялось**
+
+- Подпись с реальным профилем, запись/чтение ключей в data-protection keychain, Touch ID,
+  разрешение микрофона для бандла — нужен профиль разработчика (создаётся в Xcode).
+
+**Коммит:** не сделан, ждёт разрешения разработчика.
+
+### 2026-12-04 — дополнение: реальная подпись UroPay.app
+
+- Аккаунт в Xcode — Personal Team `R695V8M6HZ`; сертификат в Keychain был от другой
+  команды (`FHT3NJ989W`), поэтому первый `xcodebuild -allowProvisioningUpdates` дал
+  «No Account for Team», второй — «Your team has no devices». Mac зарегистрирован
+  разработчиком в Xcode, после чего Xcode выпустил macOS-профиль для `com.uropay.app`.
+- `scripts/build_app.sh` теперь выбирает сертификат, для которого выпущен профиль (SHA-1 из
+  `DeveloperCertificates` против `security find-identity`), а не первый «Apple Development».
+- `scripts/build_app.sh`: подписан `target/UroPay.app`, entitlements
+  `application-identifier = R695V8M6HZ.com.uropay.app`, `keychain-access-groups =
+  [R695V8M6HZ.com.uropay.app]`; `codesign --verify --deep --strict` — ok.
+- `open target/UroPay.app` — процесс запущен (AMFI принял профиль);
+  `UroPay.app/Contents/MacOS/uropay settings` — exit 0.
+- **Не проверено:** запись и чтение ключа в data-protection keychain и промпт Touch ID —
+  первый реальный ввод ключа делает разработчик.
