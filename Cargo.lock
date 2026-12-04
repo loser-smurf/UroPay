@@ -5575,6 +5575,8 @@ dependencies = [
  "ctrlc",
  "eframe",
  "fs2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "serde",
  "serde_json",
  "tempfile",

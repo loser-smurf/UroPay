@@ -171,6 +171,8 @@ struct SettingsWindow {
     voice_responses: bool,
     sound_ducking: bool,
     voice_device: Option<String>,
+    /// Gemini model; empty means the built-in default.
+    gemini_model: String,
     devices: Vec<String>,
     devices_requested: bool,
     voice_progress: Option<String>,
@@ -236,6 +238,7 @@ impl SettingsWindow {
             voice_responses: shown.voice_responses,
             sound_ducking: shown.sound_ducking,
             voice_device: shown.voice_device.clone(),
+            gemini_model: shown.gemini_model.clone().unwrap_or_default(),
             devices: Vec::new(),
             devices_requested: false,
             voice_progress: None,
@@ -511,8 +514,7 @@ impl SettingsWindow {
         let locale = self.locale();
         self.start_job(ctx, Job::StoreGemini, move |_| {
             Msg::Text(
-                MacKeychain::new()
-                    .store(Item::GEMINI_KEY, secret.trim().as_bytes())
+                crate::gemini_key::store(secret.trim().as_bytes())
                     .map(|()| done.to_owned())
                     .map_err(|error| error.localized(locale)),
             )
@@ -567,6 +569,9 @@ impl SettingsWindow {
         next.voice_responses = self.voice_responses;
         next.sound_ducking = self.sound_ducking;
         next.voice_device = self.voice_device.clone();
+        let model = self.gemini_model.trim();
+        next.gemini_model =
+            (!model.is_empty() && model != uropay_intent::DEFAULT_MODEL).then(|| model.to_owned());
         if clear_rpc {
             next.rpc_url = None;
         } else if !self.rpc_input.trim().is_empty() {
@@ -743,6 +748,14 @@ impl SettingsWindow {
 
                 ui.label(l.daily);
                 ui.add(egui::TextEdit::singleline(&mut self.daily).desired_width(90.0));
+                ui.end_row();
+
+                ui.label(l.gemini_model);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.gemini_model)
+                        .hint_text(uropay_intent::DEFAULT_MODEL)
+                        .desired_width(200.0),
+                );
                 ui.end_row();
 
                 ui.label(l.language);
@@ -1042,7 +1055,12 @@ fn describe_recognition(l: &Labels, locale: Locale, recognition: &voice::Recogni
         Ok(intent) => format!("{}: {}", l.understood_as, describe_intent(l, intent)),
         Err(error) => format!("{}: {}", l.not_understood, error.localized(locale)),
     };
-    format!("{said}\n{meant}\n{}", l.intent_note)
+    let json = recognition
+        .json
+        .as_deref()
+        .map(|json| format!("\n{}:\n{json}", l.gemini_json))
+        .unwrap_or_default();
+    format!("{said}\n{meant}{json}\n{}", l.intent_note)
 }
 
 /// The validated intent as one line.
@@ -1102,6 +1120,7 @@ mod tests {
             intent: Intent::from_model_json(
                 r#"{"action":"transfer","recipient":"Виталик","token":"USDC","amount":"10"}"#,
             ),
+            json: Some("{\"action\": \"transfer\"}".to_owned()),
         };
         let text = describe_recognition(l, Locale::Ru, &said);
         assert!(
@@ -1113,6 +1132,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(l.intent_note));
+        assert!(text.contains("\"action\": \"transfer\""), "{text}");
 
         // A failed transcript does not hide the intent, and the other way round.
         let half = Recognition {
@@ -1120,6 +1140,7 @@ mod tests {
             intent: Err(Error::IntentInvalid {
                 reason: "unsupported action",
             }),
+            json: None,
         };
         let text = describe_recognition(l, Locale::Ru, &half);
         assert!(text.contains(l.transcript_failed), "{text}");

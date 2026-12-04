@@ -57,13 +57,14 @@ pub async fn run(config: &Config, args: &AppArgs) -> Result<()> {
                 model: args.model.clone(),
                 contacts: args.contacts.clone(),
             };
-            intent::understand(&intent_args, &config::default_data_dir()?).await?
+            intent::understand(config, &intent_args, &config::default_data_dir()?).await?
         }
         None => {
             voice::capture_intent(
                 config,
                 &args.model,
                 args.device.as_deref().or(config.voice_device.as_deref()),
+                args.contacts.as_deref(),
             )
             .await?
         }

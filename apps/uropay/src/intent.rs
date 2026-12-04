@@ -29,8 +29,7 @@ use uropay_core::{
 };
 use uropay_intent::{Book, Intent, RecipientRef, Target, MAX_AUDIO_BYTES};
 use uropay_policy::usd::{eth_cents, usdc_cents};
-use uropay_signer::macos::MacKeychain;
-use uropay_signer::{Item, KeychainStore, StateFile};
+use uropay_signer::StateFile;
 use uropay_uniswap::{min_amount_out, plan_swap, quote_exact_input_single, SwapSnapshot, FEE_TIER};
 
 use crate::cli::IntentArgs;
@@ -77,8 +76,32 @@ fn mime_for(path: &Path) -> Result<&'static str> {
     }
 }
 
+/// Names from the address book, for the Gemini request (ADR 0018). Only names; a missing or
+/// unreadable book gives an empty list — resolution reports that problem later, by name.
+pub(crate) fn contact_names(book: Option<&str>) -> Vec<String> {
+    let path = match book {
+        Some(path) => PathBuf::from(path),
+        None => match config::default_data_dir() {
+            Ok(dir) => dir.join("contacts.json"),
+            Err(_) => return Vec::new(),
+        },
+    };
+    Book::load(&path)
+        .map(|book| {
+            book.contacts()
+                .iter()
+                .map(|contact| contact.name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Understands one command. The Gemini key is read only when there is audio to send.
-pub(crate) async fn understand(args: &IntentArgs, data_dir: &Path) -> Result<Intent> {
+pub(crate) async fn understand(
+    config: &Config,
+    args: &IntentArgs,
+    data_dir: &Path,
+) -> Result<Intent> {
     if let Some(response) = &args.response {
         let bytes = std::fs::read(response).map_err(|source| Error::AudioRead {
             path: response.into(),
@@ -104,16 +127,21 @@ pub(crate) async fn understand(args: &IntentArgs, data_dir: &Path) -> Result<Int
 
     // Read the key once, right before the request; a Touch ID cancel is an error and the
     // audio is dropped without a request.
-    let key = MacKeychain::new().load(Item::GEMINI_KEY)?;
-    let client = uropay_intent::Client::new(key, &args.model)?;
+    let key = crate::gemini_key::load()?;
+    let client = uropay_intent::Client::new(key, &crate::voice::model_for(config, &args.model))?;
     tracing::info!(
         model = client.model(),
         bytes = audio.len(),
         "one command goes to Gemini"
     );
-    let _ = data_dir; // the data directory is never part of the request
-
-    client.understand(&audio, mime).await
+    let book = args.contacts.clone().unwrap_or_else(|| {
+        data_dir
+            .join("contacts.json")
+            .to_string_lossy()
+            .into_owned()
+    });
+    let names = contact_names(Some(&book));
+    client.understand_with_contacts(&audio, mime, &names).await
 }
 
 /// A recipient after local resolution.
@@ -205,7 +233,7 @@ async fn usd_value(network: &ChainClient, token: Token, amount: TokenAmount) -> 
 /// Any validation, resolution, RPC or Gemini error. Nothing here can sign or send, so every
 /// error leaves the wallet untouched.
 pub async fn run(config: &Config, args: &IntentArgs) -> Result<()> {
-    let intent = understand(args, &config::default_data_dir()?).await?;
+    let intent = understand(config, args, &config::default_data_dir()?).await?;
     run_intent(config, args, intent).await
 }
 

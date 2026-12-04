@@ -23,8 +23,6 @@ use zeroize::Zeroizing;
 
 use uropay_core::{Config, Error, Result};
 use uropay_intent::MAX_AUDIO_BYTES;
-use uropay_signer::macos::MacKeychain;
-use uropay_signer::{Item, KeychainStore};
 use uropay_voice::frame::{read_frame, OwnedFrame};
 use uropay_voice::ipc::event;
 use uropay_voice::wav_16k_mono;
@@ -382,11 +380,18 @@ pub fn record(device: Option<&str>, on_event: &mut dyn FnMut(&str)) -> Result<Re
 /// # Errors
 ///
 /// Keychain, Gemini and strict-intent errors.
-pub async fn understand(recording: &Recording, model: &str) -> Result<uropay_intent::Intent> {
+pub async fn understand(
+    recording: &Recording,
+    model: &str,
+    contacts: Option<&str>,
+) -> Result<uropay_intent::Intent> {
     let wav = Zeroizing::new(wav_16k_mono(&recording.samples, recording.sample_rate));
-    let key = MacKeychain::new().load(Item::GEMINI_KEY)?;
+    let key = crate::gemini_key::load()?;
     let client = uropay_intent::Client::new(key, model)?;
-    client.understand(&wav, "audio/wav").await
+    let names = intent::contact_names(contacts);
+    client
+        .understand_with_contacts(&wav, "audio/wav", &names)
+        .await
 }
 
 /// Reports the length of one command without Gemini and without a plan.
@@ -418,13 +423,14 @@ pub async fn capture_intent(
     config: &Config,
     model: &str,
     device: Option<&str>,
+    contacts: Option<&str>,
 ) -> Result<uropay_intent::Intent> {
     let args = VoiceArgs {
         list_devices: false,
         device: device.map(ToOwned::to_owned),
         model: model.to_owned(),
         record_only: false,
-        contacts: None,
+        contacts: contacts.map(ToOwned::to_owned),
     };
     capture_intent_reporting(config, &args, &mut |_| {}).await
 }
@@ -446,7 +452,12 @@ pub async fn capture_intent_reporting(
     let recording = recording?;
 
     on_event(UNDERSTANDING);
-    understand(&recording, &args.model).await
+    understand(
+        &recording,
+        &model_for(config, &args.model),
+        args.contacts.as_deref(),
+    )
+    .await
 }
 
 /// Progress name reported after recording, while Gemini is working.
@@ -459,6 +470,22 @@ pub struct Recognition {
     pub transcript: Result<uropay_intent::Transcript>,
     /// The strictly validated intent, from the usual request.
     pub intent: Result<uropay_intent::Intent>,
+    /// The model's JSON behind `intent`, pretty-printed, when the parser accepted it.
+    pub json: Option<String>,
+}
+
+/// The Gemini model to use: an explicit `--model` wins; the CLI default gives way to
+/// `gemini_model` from the settings.
+#[must_use]
+pub fn model_for(config: &Config, requested: &str) -> String {
+    if requested == uropay_intent::DEFAULT_MODEL {
+        config
+            .gemini_model
+            .clone()
+            .unwrap_or_else(|| requested.to_owned())
+    } else {
+        requested.to_owned()
+    }
 }
 
 /// Recognition for the settings window: one command, then two independent Gemini requests
@@ -481,13 +508,22 @@ pub async fn recognize(
 
     on_event(UNDERSTANDING);
     let wav = Zeroizing::new(wav_16k_mono(&recording.samples, recording.sample_rate));
-    let key = MacKeychain::new().load(Item::GEMINI_KEY)?;
-    let client = uropay_intent::Client::new(key, &args.model)?;
-    let (transcript, intent) = tokio::join!(
+    let key = crate::gemini_key::load()?;
+    let names = intent::contact_names(None);
+    let client = uropay_intent::Client::new(key, &model_for(config, &args.model))?;
+    let (transcript, understood) = tokio::join!(
         client.transcribe(&wav, "audio/wav"),
-        client.understand(&wav, "audio/wav")
+        client.understand_detailed(&wav, "audio/wav", &names)
     );
-    Ok(Recognition { transcript, intent })
+    let (intent, json) = match understood {
+        Ok(understood) => (Ok(understood.intent), Some(understood.json)),
+        Err(error) => (Err(error), None),
+    };
+    Ok(Recognition {
+        transcript,
+        intent,
+        json,
+    })
 }
 
 /// Runs `uropay voice` (plan only; `--record-only`; `--list-devices`).
@@ -510,7 +546,7 @@ pub async fn run(config: &Config, args: &VoiceArgs) -> Result<()> {
     }
 
     let device = args.device.as_deref().or(config.voice_device.as_deref());
-    let intent = capture_intent(config, &args.model, device).await?;
+    let intent = capture_intent(config, &args.model, device, args.contacts.as_deref()).await?;
     let intent_args = IntentArgs {
         audio: None,
         response: None,

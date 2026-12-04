@@ -225,6 +225,12 @@ pub struct SettingsArgs {
     /// Forget the preferred microphone.
     #[arg(long, conflicts_with = "voice_device")]
     pub clear_voice_device: bool,
+    /// Gemini model name, e.g. `gemini-3.5-flash-lite`.
+    #[arg(long)]
+    pub gemini_model: Option<String>,
+    /// Go back to the built-in Gemini model.
+    #[arg(long, conflicts_with = "gemini_model")]
+    pub clear_gemini_model: bool,
     /// Speak short statuses aloud: `on` or `off`. Never amounts or addresses.
     #[arg(long)]
     pub voice_responses: Option<String>,

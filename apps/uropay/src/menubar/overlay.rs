@@ -3,38 +3,55 @@
 //! One call, one short-lived process:
 //!
 //! 1. record one command through the usual listener path (`voice::recognize`: 3 s to start,
-//!    0.8 s of silence, 15 s cap) and show what was said and how it was understood;
+//!    0.8 s of silence, 15 s cap) — a capsule at the top of the screen;
 //! 2. a transfer or a swap goes through the **same** `flow::send_*` door as `uropay app`
 //!    (ADR 0011); only the confirmation differs: the card is shown here and the user clicks
-//!    "Confirm" — there is no default, no timeout that answers yes, and closing the panel is
-//!    a cancel;
+//!    "Confirm" — there is no default, the 60 s decision timeout answers **no**, and closing
+//!    the panel is a cancel;
 //! 3. after the click `flow` takes the lock, re-checks, reserves and reads the wallet key —
 //!    that read is the Touch ID prompt. The Gemini key is read without a prompt (ADR 0017);
 //! 4. the result is a hash with a block number, or an honest `Pending`.
 //!
 //! While a confirmed operation is being signed and sent, the panel refuses to close: killing
 //! the process mid-broadcast would leave the journal to sort out what the user can see here.
+//!
+//! The look (transparent window, rounded card with a shadow, drawn badges) lives in
+//! [`super::theme`]; the panel sits at the top center so it never covers the Touch ID dialog.
 
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
-use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+use eframe::egui::{self, Align, CornerRadius, Layout, Margin, Rect, RichText, Sense};
 
 use uropay_core::{config, Config, Error, Locale, Result};
-use uropay_intent::Intent;
+use uropay_intent::{Intent, RecipientRef};
 
+use super::float;
 use super::text::{labels, Labels};
+use super::theme::{self, Palette};
 use crate::flow::{self, Outcome};
 use crate::{intent, portfolio, voice};
 
-/// Panel size in points.
-const SIZE: [f32; 2] = [440.0, 260.0];
-/// Gap between the top of the screen and the panel.
-const TOP_GAP: f32 = 36.0;
-/// A call that ended without an operation (no speech, not understood) closes by itself.
-const AUTO_CLOSE: Duration = Duration::from_secs(6);
+/// The capsule while listening and thinking.
+const PILL_SIZE: [f32; 2] = [340.0, 76.0];
+/// The card with an operation to confirm (the trusted card lines need room).
+const CARD_SIZE: [f32; 2] = [468.0, 540.0];
+/// Messages: needs setup, failed, balance, cancelled.
+const INFO_SIZE: [f32; 2] = [468.0, 356.0];
+/// The result.
+const DONE_SIZE: [f32; 2] = [380.0, 320.0];
+/// Distance from the top of the screen: below the menu bar, above the Touch ID dialog.
+const TOP_OFFSET: f32 = 80.0;
+
+/// No answer on the card for this long is a **cancel**, never a yes.
+const DECISION_TIMEOUT: Duration = Duration::from_secs(60);
+const SHOW_MISSED: Duration = Duration::from_millis(2500);
+const SHOW_CANCELLED: Duration = Duration::from_secs(2);
+const SHOW_FAILED: Duration = Duration::from_secs(12);
+const SHOW_DONE: Duration = Duration::from_secs(20);
+const SHOW_BALANCE: Duration = Duration::from_secs(15);
 
 /// Runs the panel until it is closed.
 ///
@@ -47,29 +64,52 @@ pub fn run() -> std::result::Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("UroPay")
-            .with_inner_size(SIZE)
+            .with_inner_size(PILL_SIZE)
             .with_resizable(false)
             .with_decorations(false)
-            .with_always_on_top()
-            .with_active(true),
-        // No Dock icon for a panel that lives a few seconds.
-        event_loop_builder: Some(Box::new(|builder| {
-            builder.with_activation_policy(ActivationPolicy::Accessory);
-        })),
+            .with_transparent(true)
+            .with_has_shadow(false)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop)
+            // Do not take the focus from what the user is doing: the panel is clicked.
+            .with_active(false),
+        // No Dock icon, and opening the panel does not bring UroPay to the front.
+        event_loop_builder: float::event_loop_hook(),
         ..Default::default()
     };
     eframe::run_native(
         "UroPay overlay",
         options,
-        Box::new(move |creation| Ok(Box::new(Overlay::start(&creation.egui_ctx, config)))),
+        Box::new(move |creation| {
+            // Above full-screen apps, on the current Space, without taking the focus.
+            float::float_over_everything();
+            theme::install_fonts(&creation.egui_ctx);
+            Ok(Box::new(Overlay::start(&creation.egui_ctx, config)))
+        }),
     )
     .map_err(|error| format!("overlay: {error}"))
+}
+
+/// What the operation is, in the big type of the card.
+#[derive(Clone)]
+struct Summary {
+    /// «Перевод» / «Обмен · Uniswap».
+    kind: &'static str,
+    /// «10 USDC».
+    amount: String,
+    /// The recipient's name, or «→ WETH» for a swap.
+    name: String,
+    /// ENS name or a shortened address; empty for a swap.
+    chip: String,
 }
 
 /// What the worker tells the panel.
 enum Msg {
     Progress(String),
-    Heard { said: String, meant: String },
+    Heard {
+        said: Option<String>,
+        json: Option<String>,
+    },
+    Summary(Summary),
     Card(Vec<String>),
     Sending,
     Done(Done),
@@ -77,13 +117,13 @@ enum Msg {
 
 /// How the call ended.
 enum Done {
-    /// Something happened on chain, or the balance was shown.
-    Result {
-        lines: Vec<String>,
-        hash: Option<String>,
-    },
-    /// Nothing happened: cancelled, not heard, not understood, refused by a check.
-    Nothing(String),
+    Confirmed { hash: String, block: u64 },
+    Pending { hash: String },
+    Balance(Vec<String>),
+    Cancelled,
+    NoSpeech,
+    NeedsKey(String),
+    Failed(String),
 }
 
 /// The card confirmation: shows the card on the panel and waits for a click.
@@ -113,24 +153,32 @@ impl flow::Confirm for PanelConfirm {
     }
 }
 
-#[derive(PartialEq, Eq)]
 enum Stage {
     Listening,
     Working,
-    Card,
+    Ready,
     Sending,
-    Done,
+    Missed,
+    NeedsKey(String),
+    Failed(String),
+    Balance(Vec<String>),
+    Done { hash: String, block: Option<u64> },
+    Cancelled,
 }
 
 struct Overlay {
     labels: &'static Labels,
     stage: Stage,
+    /// When the current stage began (timers, animations).
+    since: Instant,
+    opened: Instant,
     progress: Option<String>,
-    heard: Option<(String, String)>,
+    said: Option<String>,
+    json: Option<String>,
+    show_json: bool,
+    summary: Option<Summary>,
     card: Vec<String>,
-    done: Option<Done>,
-    done_at: Option<Instant>,
-    placed: bool,
+    placed: Option<[f32; 2]>,
     from_worker: Receiver<Msg>,
     decisions: Option<Sender<bool>>,
 }
@@ -151,10 +199,8 @@ impl Overlay {
                 .enable_all()
                 .build()
             {
-                Ok(runtime) => {
-                    runtime.block_on(call(&config, labels, &to_panel, &repaint, &confirm))
-                }
-                Err(_) => Done::Nothing(labels.runtime_failed.to_owned()),
+                Ok(runtime) => runtime.block_on(call(&config, &to_panel, &repaint, &confirm)),
+                Err(_) => Done::Failed(labels.runtime_failed.to_owned()),
             };
             let _ = to_panel.send(Msg::Done(done));
             repaint.request_repaint();
@@ -162,36 +208,64 @@ impl Overlay {
         Self {
             labels,
             stage: Stage::Listening,
+            since: Instant::now(),
+            opened: Instant::now(),
             progress: None,
-            heard: None,
+            said: None,
+            json: None,
+            show_json: false,
+            summary: None,
             card: Vec::new(),
-            done: None,
-            done_at: None,
-            placed: false,
+            placed: None,
             from_worker,
             decisions: Some(decide),
         }
+    }
+
+    fn go(&mut self, stage: Stage) {
+        self.stage = stage;
+        self.since = Instant::now();
     }
 
     fn poll(&mut self) {
         while let Ok(message) = self.from_worker.try_recv() {
             match message {
                 Msg::Progress(name) => {
-                    if name == voice::UNDERSTANDING || name == "checking" {
-                        self.stage = Stage::Working;
+                    if (name == voice::UNDERSTANDING || name == "checking")
+                        && matches!(self.stage, Stage::Listening)
+                    {
+                        self.go(Stage::Working);
                     }
                     self.progress = Some(name);
                 }
-                Msg::Heard { said, meant } => self.heard = Some((said, meant)),
+                Msg::Heard { said, json } => {
+                    self.said = said;
+                    self.json = json;
+                }
+                Msg::Summary(summary) => self.summary = Some(summary),
                 Msg::Card(lines) => {
                     self.card = lines;
-                    self.stage = Stage::Card;
+                    self.go(Stage::Ready);
                 }
-                Msg::Sending => self.stage = Stage::Sending,
+                Msg::Sending => self.go(Stage::Sending),
                 Msg::Done(done) => {
-                    self.done = Some(done);
-                    self.stage = Stage::Done;
-                    self.done_at = Some(Instant::now());
+                    // A local cancel already shows «Отменено»; the worker's echo changes nothing.
+                    if matches!(self.stage, Stage::Cancelled) {
+                        continue;
+                    }
+                    let stage = match done {
+                        Done::Confirmed { hash, block } => Stage::Done {
+                            hash,
+                            block: Some(block),
+                        },
+                        Done::Pending { hash } => Stage::Done { hash, block: None },
+                        Done::Balance(lines) => Stage::Balance(lines),
+                        Done::Cancelled => Stage::Cancelled,
+                        Done::NoSpeech => Stage::Missed,
+                        Done::NeedsKey(detail) => Stage::NeedsKey(detail),
+                        Done::Failed(detail) => Stage::Failed(detail),
+                    };
+                    self.go(stage);
                 }
             }
         }
@@ -201,155 +275,439 @@ impl Overlay {
         if let Some(decide) = self.decisions.take() {
             let _ = decide.send(yes);
         }
-        if yes {
-            self.stage = Stage::Sending;
-        }
+    }
+
+    fn cancel(&mut self) {
+        self.decide(false);
+        self.go(Stage::Cancelled);
     }
 
     /// Closing is a cancel, except while a confirmed operation is being signed and sent.
     fn close(&mut self, ctx: &egui::Context) {
-        if self.stage == Stage::Sending {
+        if matches!(self.stage, Stage::Sending) {
             return;
         }
-        if self.stage == Stage::Listening {
+        if matches!(self.stage, Stage::Listening) {
             voice::cancel_current();
         }
         self.decide(false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    fn place(&mut self, ctx: &egui::Context) {
-        if self.placed {
-            return;
-        }
-        if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
-            let x = ((monitor.x - SIZE[0]) / 2.0).max(0.0);
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, TOP_GAP)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            self.placed = true;
+    fn is_pill(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Listening | Stage::Working | Stage::Missed
+        )
+    }
+
+    fn size(&self) -> [f32; 2] {
+        match self.stage {
+            Stage::Listening | Stage::Working | Stage::Missed => PILL_SIZE,
+            Stage::Ready | Stage::Sending => CARD_SIZE,
+            Stage::Done { .. } => DONE_SIZE,
+            Stage::NeedsKey(_) | Stage::Failed(_) | Stage::Balance(_) | Stage::Cancelled => {
+                INFO_SIZE
+            }
         }
     }
 
-    fn body(&mut self, ui: &mut egui::Ui) {
-        let l = self.labels;
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("UroPay · Sepolia").small().weak());
-        });
-        ui.add_space(4.0);
-
-        if let Some((said, meant)) = &self.heard {
-            ui.label(said);
-            ui.label(egui::RichText::new(meant).strong());
-            ui.add_space(6.0);
+    /// Stages that end the call close by themselves; the card cancels after a minute.
+    fn timers(&mut self, ctx: &egui::Context) {
+        let elapsed = self.since.elapsed();
+        let close = match self.stage {
+            Stage::Missed => elapsed >= SHOW_MISSED,
+            Stage::Cancelled => elapsed >= SHOW_CANCELLED,
+            Stage::Failed(_) | Stage::NeedsKey(_) => elapsed >= SHOW_FAILED,
+            Stage::Balance(_) => elapsed >= SHOW_BALANCE,
+            Stage::Done { .. } => elapsed >= SHOW_DONE,
+            _ => false,
+        };
+        if close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if matches!(self.stage, Stage::Ready) && elapsed >= DECISION_TIMEOUT {
+            self.cancel();
+        }
+        let animating = matches!(
+            self.stage,
+            Stage::Listening | Stage::Working | Stage::Sending
+        ) || (matches!(self.stage, Stage::Done { .. })
+            && elapsed < Duration::from_millis(400));
+        ctx.request_repaint_after(Duration::from_millis(if animating { 33 } else { 250 }));
+    }
 
+    fn keys(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if matches!(self.stage, Stage::Ready) {
+                self.cancel();
+            } else {
+                self.close(ctx);
+            }
+        }
+        if matches!(self.stage, Stage::Ready)
+            && ctx.input(|input| input.key_pressed(egui::Key::Enter))
+        {
+            // Enter is the same explicit act as the click: the card is on screen.
+            self.decide(true);
+            self.go(Stage::Sending);
+        }
+    }
+
+    /// «Слушаю…» / «Понимаю команду…» / «Не услышал команду»: icon and text centered, × on
+    /// the right.
+    fn pill(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.labels;
+        let rect = ui.max_rect();
+        let painter = ui.painter().clone();
+        let (text, color) = match self.stage {
+            Stage::Missed => (l.ov_missed, p.secondary),
+            Stage::Working => (pill_text(l, self.progress.as_deref()), p.text),
+            _ => (l.ov_listening, p.text),
+        };
+        let galley = painter.layout_no_wrap(text.to_owned(), theme::semibold(16.0), color);
+        let icon_w = 22.0;
+        let gap = 10.0;
+        let content_right = rect.right() - 26.0;
+        let total = icon_w + gap + galley.size().x;
+        let left = (rect.left() + content_right) / 2.0 - total / 2.0;
+        let icon = Rect::from_center_size(
+            egui::pos2(left + icon_w / 2.0, rect.center().y),
+            egui::vec2(icon_w, 18.0),
+        );
+        let t = self.opened.elapsed().as_secs_f32();
         match self.stage {
-            Stage::Listening => {
-                ui.heading(format!("🎙 {}", l.ov_listening));
-                ui.label(progress_text(l, self.progress.as_deref()));
+            Stage::Missed => theme::alert_badge(&painter, icon.center(), 9.0, p.orange),
+            Stage::Working => theme::activity(&painter, icon.center(), 9.0, t, p.secondary),
+            _ => theme::voice_bars(&painter, icon, t, p.blue),
+        }
+        painter.galley(
+            egui::pos2(left + icon_w + gap, rect.center().y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+        let close = Rect::from_center_size(
+            egui::pos2(rect.right() - 6.0, rect.center().y),
+            egui::vec2(22.0, 22.0),
+        );
+        let mut clicked = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(close), |ui| {
+            clicked = theme::close_button(ui, p);
+        });
+        if clicked {
+            self.close(ui.ctx());
+        }
+    }
+
+    /// The card: «UroPay» and × on top, then the stage.
+    fn card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let sending = matches!(self.stage, Stage::Sending);
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("UroPay · Sepolia")
+                    .font(theme::semibold(12.0))
+                    .color(p.tertiary),
+            );
+            // No close while the operation is being signed and sent.
+            if !sending {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = theme::close_button(ui, p);
+                });
+            }
+        });
+        if close {
+            if matches!(self.stage, Stage::Ready) {
+                self.decide(false);
+            }
+            self.close(ui.ctx());
+            return;
+        }
+        self.stage_ui(ui, p);
+    }
+
+    fn stage_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.labels;
+        let ctx = ui.ctx().clone();
+        match &self.stage {
+            Stage::Listening | Stage::Working | Stage::Missed => {}
+            Stage::NeedsKey(detail) => {
+                let detail = detail.clone();
+                ui.add_space(14.0);
+                badge(ui, 24.0, |pt, c| theme::alert_badge(pt, c, 24.0, p.orange));
                 ui.add_space(8.0);
-                if ui.button(l.ov_cancel).clicked() {
-                    self.close(ui.ctx());
+                theme::centered(ui, l.ov_needs_setup, theme::semibold(18.0), p.text);
+                ui.add_space(2.0);
+                theme::centered(ui, detail, theme::regular(13.5), p.secondary);
+                let (close, open) = theme::button_pair(ui, p, l.ov_close, l.ov_open_settings);
+                if open {
+                    open_settings();
+                }
+                if close || open {
+                    self.close(&ctx);
                 }
             }
-            Stage::Working => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(progress_text(l, self.progress.as_deref()));
-                });
-                if ui.button(l.ov_cancel).clicked() {
-                    self.close(ui.ctx());
+            Stage::Failed(detail) => {
+                let detail = detail.clone();
+                ui.add_space(10.0);
+                badge(ui, 24.0, |pt, c| theme::alert_badge(pt, c, 24.0, p.red));
+                ui.add_space(8.0);
+                theme::centered(ui, l.ov_failed, theme::semibold(18.0), p.text);
+                ui.add_space(2.0);
+                theme::centered(ui, detail, theme::regular(13.5), p.secondary);
+                ui.add_space(8.0);
+                self.heard(ui, p);
+                if theme::bottom_button(ui, p, l.ov_close) {
+                    self.close(&ctx);
                 }
             }
-            Stage::Card => {
-                ui.label(egui::RichText::new(l.ov_card_title).strong());
-                egui::ScrollArea::vertical()
-                    .max_height(120.0)
-                    .show(ui, |ui| {
-                        for line in &self.card {
-                            ui.label(egui::RichText::new(line).monospace().small());
-                        }
-                    });
+            Stage::Balance(lines) => {
+                let lines = lines.clone();
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(egui::RichText::new(l.ov_confirm).strong())
-                        .clicked()
-                    {
-                        self.decide(true);
-                    }
-                    if ui.button(l.ov_cancel).clicked() {
-                        self.decide(false);
-                    }
-                });
+                theme::centered(ui, l.ov_balance, theme::semibold(20.0), p.text);
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(p.chip)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .max_height(170.0)
+                            .show(ui, |ui| {
+                                for line in &lines {
+                                    ui.label(
+                                        RichText::new(line)
+                                            .font(theme::regular(13.0))
+                                            .color(p.text),
+                                    );
+                                }
+                            });
+                    });
+                if theme::bottom_primary(ui, p, l.ov_ok) {
+                    self.close(&ctx);
+                }
+            }
+            Stage::Ready => {
+                self.summary_ui(ui, p);
+                ui.add_space(6.0);
+                self.heard(ui, p);
+                ui.add_space(4.0);
+                self.card_lines(ui, p);
+                let (cancel, ok) = theme::button_pair(ui, p, l.ov_cancel, l.ov_confirm);
+                if cancel {
+                    self.cancel();
+                } else if ok {
+                    self.decide(true);
+                    self.go(Stage::Sending);
+                }
             }
             Stage::Sending => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(l.ov_touch_id);
-                });
+                self.summary_ui(ui, p);
+                ui.add_space(22.0);
+                badge(ui, 22.0, |pt, c| theme::touch_id_badge(pt, c, 22.0, p.red));
+                ui.add_space(8.0);
+                theme::centered(ui, l.ov_touch, theme::semibold(15.0), p.text);
+                theme::centered(ui, l.ov_touch_id, theme::regular(12.5), p.secondary);
+                ui.add_space(10.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::hover());
+                let t = self.opened.elapsed().as_secs_f32();
+                theme::activity(ui.painter(), rect.center(), 9.0, t, p.blue);
             }
-            Stage::Done => {
-                match &self.done {
-                    Some(Done::Result { lines, hash }) => {
-                        for line in lines {
-                            ui.label(line);
-                        }
-                        if let Some(hash) = hash {
-                            ui.hyperlink_to(
-                                l.ov_explorer,
-                                format!("https://sepolia.etherscan.io/tx/{hash}"),
+            Stage::Done { hash, block } => {
+                let (hash, block) = (hash.clone(), *block);
+                ui.add_space(4.0);
+                if let Some(block) = block {
+                    // The check «pops»: grows with a small overshoot during the first 0.35 s.
+                    let k = pop(self.since.elapsed().as_secs_f32() / 0.35);
+                    badge(ui, 24.0, |pt, c| {
+                        theme::check_badge(pt, c, 24.0 * k, p.green)
+                    });
+                    ui.add_space(6.0);
+                    theme::centered(ui, l.ov_done, theme::semibold(22.0), p.text);
+                    if let Some(summary) = &self.summary {
+                        theme::centered(ui, done_line(summary), theme::regular(14.0), p.secondary);
+                    }
+                    ui.add_space(6.0);
+                    theme::centered(
+                        ui,
+                        format!("{} {block}", l.ov_confirmed),
+                        theme::regular(11.5),
+                        p.tertiary,
+                    );
+                } else {
+                    badge(ui, 24.0, |pt, c| theme::alert_badge(pt, c, 24.0, p.orange));
+                    ui.add_space(6.0);
+                    theme::centered(ui, l.ov_sent, theme::semibold(22.0), p.text);
+                    theme::centered(ui, l.ov_pending, theme::regular(12.5), p.secondary);
+                }
+                ui.add_space(4.0);
+                theme::centered(ui, short(&hash), egui::FontId::monospace(11.0), p.tertiary);
+                ui.add_space(2.0);
+                ui.vertical_centered(|ui| {
+                    let link = ui.add(
+                        egui::Label::new(
+                            RichText::new(l.ov_explorer)
+                                .font(theme::regular(12.0))
+                                .color(p.blue),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if link
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        let url = format!("https://sepolia.etherscan.io/tx/{hash}");
+                        let _ = Command::new("/usr/bin/open").arg(url).spawn();
+                    }
+                });
+                if theme::bottom_primary(ui, p, l.ov_ok) {
+                    self.close(&ctx);
+                }
+            }
+            Stage::Cancelled => {
+                ui.add_space(64.0);
+                badge(ui, 24.0, |pt, c| {
+                    theme::alert_badge(pt, c, 24.0, p.tertiary)
+                });
+                ui.add_space(8.0);
+                theme::centered(ui, l.ov_cancelled_short, theme::semibold(20.0), p.secondary);
+                theme::centered(ui, l.ov_cancelled, theme::regular(12.5), p.tertiary);
+            }
+        }
+    }
+
+    /// Big amount, recipient and its chip.
+    fn summary_ui(&self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(summary) = &self.summary else {
+            theme::centered(ui, self.labels.ov_card_title, theme::semibold(18.0), p.text);
+            return;
+        };
+        ui.add_space(2.0);
+        theme::centered(ui, summary.kind, theme::regular(13.0), p.secondary);
+        theme::centered(ui, summary.amount.as_str(), theme::semibold(36.0), p.text);
+        theme::centered(ui, summary.name.as_str(), theme::regular(18.0), p.text);
+        if !summary.chip.is_empty() {
+            ui.add_space(4.0);
+            theme::chip(ui, p, &summary.chip, egui::FontId::monospace(12.0));
+        }
+    }
+
+    /// The card lines `flow` produced: what will actually be signed (limits, fee, network).
+    fn card_lines(&self, ui: &mut egui::Ui, p: &Palette) {
+        egui::Frame::new()
+            .fill(p.chip)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        for line in &self.card {
+                            ui.label(
+                                RichText::new(line)
+                                    .font(theme::regular(12.0))
+                                    .color(p.secondary),
                             );
                         }
-                    }
-                    Some(Done::Nothing(text)) => {
-                        ui.label(text);
-                    }
-                    None => {}
-                }
-                ui.add_space(6.0);
-                if ui.button(l.ov_close).clicked() {
-                    self.close(ui.ctx());
-                }
+                    });
+            });
+    }
+
+    /// «…what was said…» and the Gemini JSON behind a toggle.
+    fn heard(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.labels;
+        if let Some(said) = self.said.as_deref().filter(|s| !s.trim().is_empty()) {
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(format!("«{said}»"))
+                        .font(theme::regular(12.5))
+                        .color(p.tertiary)
+                        .italics(),
+                );
+            });
+        }
+        let Some(json) = self.json.clone() else {
+            return;
+        };
+        ui.vertical_centered(|ui| {
+            let text = if self.show_json {
+                l.ov_hide_json
+            } else {
+                l.ov_show_json
+            };
+            let link = ui.add(
+                egui::Label::new(RichText::new(text).font(theme::regular(12.0)).color(p.blue))
+                    .sense(Sense::click()),
+            );
+            if link
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.show_json = !self.show_json;
             }
+        });
+        if self.show_json {
+            egui::Frame::new()
+                .fill(p.chip)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("json")
+                        .max_height(70.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(json)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.secondary),
+                            );
+                        });
+                });
         }
     }
 }
 
 impl eframe::App for Overlay {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.place(ctx);
-        self.poll();
+    /// Transparent window: only the rounded card (and its shadow) is visible.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
 
-        if ctx.input(|input| input.viewport().close_requested()) && self.stage == Stage::Sending {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+        if ctx.input(|input| input.viewport().close_requested())
+            && matches!(self.stage, Stage::Sending)
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            if self.stage == Stage::Card {
-                self.decide(false);
-            } else {
-                self.close(ctx);
-            }
-        }
-        if self.stage == Stage::Card && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
-            // Enter is the same explicit act as the click: the card is on screen.
-            self.decide(true);
-        }
-        if let (Some(Done::Nothing(_)), Some(at)) = (&self.done, self.done_at) {
-            if at.elapsed() >= AUTO_CLOSE {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(250));
-            }
-        }
+        self.keys(ctx);
+        self.timers(ctx);
+        place_top_center(ctx, self.size(), &mut self.placed);
 
+        let p = theme::palette(ctx.style().visuals.dark_mode);
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .inner_margin(egui::Margin::same(14))
-                    .corner_radius(egui::CornerRadius::same(12)),
-            )
-            .show(ctx, |ui| self.body(ui));
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                if self.is_pill() {
+                    let radius = (PILL_SIZE[1] - 2.0 * f32::from(theme::SHADOW_ROOM)) / 2.0;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let radius = radius as u8;
+                    theme::card(&p, radius, Margin::symmetric(16, 0)).show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        self.pill(ui, &p);
+                    });
+                } else {
+                    theme::card(&p, 20, Margin::symmetric(22, 16)).show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        self.card(ui, &p);
+                    });
+                }
+            });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -359,23 +717,84 @@ impl eframe::App for Overlay {
     }
 }
 
-/// The status line for the last listener or worker event.
-fn progress_text(l: &Labels, event: Option<&str>) -> &'static str {
+/// Space for a centered drawn badge.
+fn badge(ui: &mut egui::Ui, r: f32, draw: impl FnOnce(&egui::Painter, egui::Pos2)) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), r * 2.0 + 6.0),
+        Sense::hover(),
+    );
+    draw(ui.painter(), rect.center());
+}
+
+/// Ease-out with a small overshoot: 0 → 1.08 → 1 over `x` in 0..=1.
+fn pop(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let c = 1.7;
+    let y = x - 1.0;
+    (1.0 + (c + 1.0) * y * y * y + c * y * y).max(0.05)
+}
+
+/// «10 USDC → Виталик».
+fn done_line(summary: &Summary) -> String {
+    format!(
+        "{} → {}",
+        summary.amount,
+        summary.name.trim_start_matches("→ ")
+    )
+}
+
+/// `0x1234…cdef` for an address or a hash.
+fn short(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 14 {
+        return text.to_owned();
+    }
+    let head: String = chars[..6].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Resizes the window to `size` and moves it to the top center of the screen (once per size),
+/// so it never covers the system Touch ID dialog in the middle.
+fn place_top_center(ctx: &egui::Context, size: [f32; 2], placed: &mut Option<[f32; 2]>) {
+    if *placed == Some(size) {
+        return;
+    }
+    let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) else {
+        return;
+    };
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+        size[0], size[1],
+    )));
+    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+        ((monitor.x - size[0]) / 2.0).max(0.0),
+        TOP_OFFSET,
+    )));
+    *placed = Some(size);
+}
+
+/// Opens the settings window, where the Gemini key is stored.
+fn open_settings() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe)
+            .args(["menubar", "--window"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn();
+    }
+}
+
+/// The capsule text while working.
+fn pill_text(l: &Labels, event: Option<&str>) -> &'static str {
     match event {
-        Some("speech") => l.hearing,
-        Some("silence" | "truncated" | "done") => l.recorded,
-        Some("timeout") => l.no_speech_yet,
         Some("checking") => l.ov_checking,
-        Some(name) if name == voice::UNDERSTANDING => l.understanding,
-        Some("recording") => l.say_command,
-        _ => l.starting_mic,
+        _ => l.ov_understanding,
     }
 }
 
 /// The whole call, from the microphone to the result.
 async fn call(
     config: &Config,
-    l: &'static Labels,
     to_panel: &Sender<Msg>,
     repaint: &egui::Context,
     confirm: &PanelConfirm,
@@ -384,52 +803,74 @@ async fn call(
         let _ = to_panel.send(Msg::Progress(name.to_owned()));
         repaint.request_repaint();
     };
-    match operate(config, l, to_panel, repaint, &progress, confirm).await {
+    match operate(config, to_panel, repaint, &progress, confirm).await {
         Ok(done) => done,
-        Err(Error::AuthCancelled | Error::VoiceCancelled) => {
-            Done::Nothing(l.ov_cancelled.to_owned())
+        Err(Error::AuthCancelled | Error::VoiceCancelled) => Done::Cancelled,
+        Err(Error::VoiceNoSpeech) => Done::NoSpeech,
+        Err(error @ (Error::GeminiNotConfigured | Error::GeminiKeyInvalid)) => {
+            Done::NeedsKey(error.localized(config.locale))
         }
-        Err(error) => Done::Nothing(error.localized(config.locale)),
+        Err(error) => Done::Failed(error.localized(config.locale)),
     }
 }
 
 async fn operate(
     config: &Config,
-    l: &'static Labels,
     to_panel: &Sender<Msg>,
     repaint: &egui::Context,
     progress: &dyn Fn(&str),
     confirm: &PanelConfirm,
 ) -> Result<Done> {
+    let l = labels(config.locale == Locale::Ru);
     let recognition = voice::recognize(config, config.voice_device.as_deref(), &mut |name| {
         progress(name);
     })
     .await?;
 
-    let said = match &recognition.transcript {
-        Ok(transcript) if !transcript.is_empty() => format!("{}: «{transcript}»", l.you_said),
-        _ => format!("{}: —", l.you_said),
-    };
-    let intent = recognition.intent?;
-    let meant = format!(
-        "{}: {}",
-        l.understood_as,
-        super::window::describe_intent(l, &intent)
-    );
-    let _ = to_panel.send(Msg::Heard { said, meant });
+    let said = recognition
+        .transcript
+        .as_ref()
+        .ok()
+        .map(ToString::to_string);
+    let _ = to_panel.send(Msg::Heard {
+        said,
+        json: recognition.json.clone(),
+    });
     repaint.request_repaint();
+    let intent = recognition.intent?;
     progress("checking");
+
+    let send_summary = |summary: Summary| {
+        let _ = to_panel.send(Msg::Summary(summary));
+        repaint.request_repaint();
+    };
 
     let outcome = match intent {
         Intent::Balance => {
-            let mut lines = vec![l.ov_balance.to_owned()];
-            lines.extend(portfolio::balance_lines(config).await?);
-            return Ok(Done::Result { lines, hash: None });
+            return Ok(Done::Balance(portfolio::balance_lines(config).await?));
         }
         Intent::Transfer(transfer) => {
             let network = uropay_chain::ChainClient::connect(crate::rpc_url(config)?).await?;
             let book = config::default_data_dir()?.join("contacts.json");
             let resolved = intent::resolve_recipient(&network, &book, &transfer.recipient).await?;
+            let address = resolved.address.to_string();
+            let name = match &transfer.recipient {
+                RecipientRef::Contact(name) | RecipientRef::Ens(name) => name.clone(),
+                RecipientRef::Address(_) => short(&address),
+            };
+            send_summary(Summary {
+                kind: l.ov_payment,
+                amount: format!(
+                    "{} {}",
+                    transfer.amount.to_decimal_string(),
+                    transfer.token.symbol()
+                ),
+                name,
+                chip: resolved.ens.clone().map_or_else(
+                    || short(&address),
+                    |ens| format!("{ens} · {}", short(&address)),
+                ),
+            });
             let (to, ens) = resolved.flow_target();
             flow::send_transfer_confirmed_by(
                 config,
@@ -442,6 +883,16 @@ async fn operate(
             .await?
         }
         Intent::Swap(swap) => {
+            send_summary(Summary {
+                kind: l.ov_swap,
+                amount: format!(
+                    "{} {}",
+                    swap.amount_in.to_decimal_string(),
+                    swap.token_in.symbol()
+                ),
+                name: format!("→ {}", swap.token_out.symbol()),
+                chip: String::new(),
+            });
             flow::send_swap_confirmed_by(
                 config,
                 &swap.amount_in.to_decimal_string(),
@@ -454,17 +905,11 @@ async fn operate(
     };
 
     Ok(match outcome {
-        Outcome::Confirmed { hash, block_number } => Done::Result {
-            lines: vec![
-                format!("✅ {} {block_number}", l.ov_confirmed),
-                hash.clone(),
-            ],
-            hash: Some(hash),
+        Outcome::Confirmed { hash, block_number } => Done::Confirmed {
+            hash,
+            block: block_number,
         },
-        Outcome::Pending { hash } => Done::Result {
-            lines: vec![l.ov_pending.to_owned(), hash.clone()],
-            hash: Some(hash),
-        },
+        Outcome::Pending { hash } => Done::Pending { hash },
     })
 }
 
@@ -477,7 +922,7 @@ mod tests {
 
     use uropay_core::{Error, Locale};
 
-    use super::{Msg, PanelConfirm};
+    use super::{pop, short, Msg, PanelConfirm};
     use crate::flow::Confirm;
 
     fn confirm_with(decision: Option<bool>) -> (Result<(), Error>, Vec<&'static str>) {
@@ -531,5 +976,31 @@ mod tests {
         for forbidden in ["wallet::load", "sign_eip1559", "uropay_signer"] {
             assert!(!production.contains(forbidden), "{forbidden}");
         }
+    }
+
+    #[test]
+    fn the_decision_timeout_is_a_cancel() {
+        let source = include_str!("overlay.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        let timer = production
+            .split("elapsed >= DECISION_TIMEOUT")
+            .nth(1)
+            .unwrap();
+        let body = timer.split('}').next().unwrap();
+        assert!(body.contains("self.cancel()"));
+        assert!(!body.contains("decide(true)"));
+    }
+
+    #[test]
+    fn the_check_pops_and_settles_at_full_size() {
+        assert!(pop(0.0) > 0.0);
+        assert!((pop(1.0) - 1.0).abs() < 1e-6);
+        assert!((0..=20).any(|i| pop(i as f32 / 20.0) > 1.0));
+    }
+
+    #[test]
+    fn long_hashes_are_shortened_short_text_is_kept() {
+        assert_eq!(short("0x1234567890abcdef1234"), "0x1234…1234");
+        assert_eq!(short("vitalik.eth"), "vitalik.eth");
     }
 }

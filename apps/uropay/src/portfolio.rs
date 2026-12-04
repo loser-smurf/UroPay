@@ -214,6 +214,7 @@ mod tests {
             voice_device: None,
             voice_responses: true,
             sound_ducking: true,
+            gemini_model: None,
         }
     }
 

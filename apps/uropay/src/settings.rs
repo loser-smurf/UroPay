@@ -64,6 +64,16 @@ pub fn run(_config: &Config, args: &SettingsArgs) -> Result<()> {
         config.voice_device = None;
         changed = true;
     }
+    if let Some(model) = &args.gemini_model {
+        let model = model.trim();
+        uropay_core::config::validate_model_name(model)?;
+        config.gemini_model = Some(model.to_owned());
+        changed = true;
+    }
+    if args.clear_gemini_model {
+        config.gemini_model = None;
+        changed = true;
+    }
     if let Some(flag) = &args.voice_responses {
         config.voice_responses = parse_on_off(flag)?;
         changed = true;
@@ -163,6 +173,13 @@ fn print_settings(config: &Config) {
         } else {
             "default"
         })
+    );
+    println!(
+        "Gemini:    {}",
+        config
+            .gemini_model
+            .as_deref()
+            .unwrap_or(uropay_intent::DEFAULT_MODEL)
     );
     println!(
         "{}{}",

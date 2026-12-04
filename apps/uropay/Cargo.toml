@@ -41,6 +41,10 @@ ctrlc = "3.4"
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 tray-icon = { version = "0.24", default-features = false }
+# The voice panel floats over full-screen apps on the current Space (`menubar/float.rs`).
+# Same versions winit already pulls in; only safe AppKit calls are used.
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow"] }
 
 [dev-dependencies]
 tempfile.workspace = true

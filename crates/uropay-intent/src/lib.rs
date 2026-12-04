@@ -19,7 +19,10 @@ pub mod gemini;
 pub mod intent;
 
 pub use contacts::{Book, Contact, Target};
-pub use gemini::{Client, Transcript, DEFAULT_MODEL, MAX_AUDIO_BYTES, MAX_TRANSCRIPT_CHARS};
+pub use gemini::{
+    Client, Transcript, Understood, DEFAULT_MODEL, MAX_AUDIO_BYTES, MAX_PROMPT_CONTACTS,
+    MAX_TRANSCRIPT_CHARS,
+};
 pub use intent::{Intent, RecipientRef, SwapIntent, TransferIntent};
 
 #[cfg(test)]

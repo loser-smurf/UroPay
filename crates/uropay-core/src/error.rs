@@ -370,6 +370,28 @@ pub enum Error {
         detail: ExternalText,
     },
 
+    /// The configured Gemini model does not exist or is closed to this key (HTTP 404).
+    #[error("the Gemini model \"{model}\" is not available; choose another in the settings")]
+    GeminiModelUnavailable {
+        /// Model name; validated, so it holds no markup or secret.
+        model: String,
+    },
+
+    /// Gemini refused the API key (HTTP 400 `API_KEY_INVALID`, 401, 403).
+    #[error("the Gemini API key was refused; replace it in the settings")]
+    GeminiKeyInvalid,
+
+    /// Gemini rate limit (HTTP 429).
+    #[error("Gemini rate limit exceeded; try again later")]
+    GeminiRateLimited,
+
+    /// Gemini answered without content: a safety block or another finish reason.
+    #[error("Gemini declined to answer: {reason}")]
+    GeminiBlocked {
+        /// Scrubbed reason code from the answer, e.g. `SAFETY`.
+        reason: ExternalText,
+    },
+
     /// Gemini answered, but not with an envelope UroPay understands.
     #[error("malformed Gemini response: {detail}")]
     GeminiMalformed {
@@ -706,6 +728,16 @@ impl Error {
                 format!("Gemini отклонил запрос (HTTP {code}): {detail}")
             }
             Self::GeminiMalformed { detail } => format!("некорректный ответ Gemini: {detail}"),
+            Self::GeminiModelUnavailable { model } => {
+                format!("модель Gemini «{model}» недоступна; выберите другую в настройках")
+            }
+            Self::GeminiKeyInvalid => {
+                "ключ Gemini API отклонён; замените его в настройках".to_owned()
+            }
+            Self::GeminiRateLimited => {
+                "превышен лимит запросов Gemini; попробуйте позже".to_owned()
+            }
+            Self::GeminiBlocked { reason } => format!("Gemini отказался отвечать: {reason}"),
             Self::VoiceNoSpeech => "речь не началась вовремя; запись не сделана".to_owned(),
             Self::VoiceCancelled => "запись отменена; ничего не отправлено".to_owned(),
             Self::VoiceUnavailable { reason } => format!("голосовой ввод недоступен: {reason}"),
@@ -867,7 +899,9 @@ impl Error {
             | Self::RpcMalformed { .. }
             | Self::GeminiUnavailable
             | Self::GeminiRejected { .. }
-            | Self::GeminiMalformed { .. } => ErrorKind::Network,
+            | Self::GeminiMalformed { .. }
+            | Self::GeminiRateLimited
+            | Self::GeminiBlocked { .. } => ErrorKind::Network,
 
             Self::RpcNotConfigured
             | Self::LockUnavailable
@@ -889,6 +923,8 @@ impl Error {
             | Self::ConfigPermissions { .. }
             | Self::SettingInvalid { .. }
             | Self::GeminiNotConfigured
+            | Self::GeminiModelUnavailable { .. }
+            | Self::GeminiKeyInvalid
             | Self::VoiceUnavailable { .. }
             | Self::VoiceDeviceNotFound
             | Self::ContactsRead { .. }

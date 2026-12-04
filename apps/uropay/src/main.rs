@@ -17,6 +17,7 @@ mod app;
 mod cli;
 mod contacts;
 mod flow;
+mod gemini_key;
 mod i18n;
 mod intent;
 mod logging;

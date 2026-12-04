@@ -21,9 +21,11 @@
 //! Both run before the async runtime is created: AppKit wants the main thread, and nothing
 //! here is async.
 
+mod float;
 mod icon;
 mod overlay;
 mod text;
+mod theme;
 mod tray;
 mod usd;
 mod wake;

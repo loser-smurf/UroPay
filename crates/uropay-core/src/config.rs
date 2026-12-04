@@ -94,6 +94,8 @@ pub struct Config {
     pub voice_responses: bool,
     /// Whether system output volume is lowered while the microphone records.
     pub sound_ducking: bool,
+    /// Gemini model name. `None` means the built-in default of the intent engine.
+    pub gemini_model: Option<String>,
 }
 
 impl Default for Config {
@@ -107,6 +109,7 @@ impl Default for Config {
             voice_device: None,
             voice_responses: true,
             sound_ducking: true,
+            gemini_model: None,
         }
     }
 }
@@ -181,6 +184,9 @@ impl Config {
         if let Some(url) = self.rpc_url.as_deref() {
             validate_rpc_url(url)?;
         }
+        if let Some(model) = self.gemini_model.as_deref() {
+            validate_model_name(model)?;
+        }
         Ok(())
     }
 
@@ -241,6 +247,28 @@ pub fn default_data_dir() -> Result<PathBuf> {
         .join(crate::NAME))
 }
 
+/// A Gemini model name goes into the request URL path: ASCII letters, digits, `-` and `.`,
+/// 1..=64 bytes, and nothing that could change the path.
+///
+/// # Errors
+///
+/// [`Error::SettingInvalid`] for anything else.
+pub fn validate_model_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && !name.contains("..");
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::SettingInvalid {
+            reason: "the Gemini model name must be letters, digits, '-' and '.', up to 64",
+        })
+    }
+}
+
 /// Accepts `https://…` or a plain-HTTP loopback endpoint, and nothing in between.
 ///
 /// Credentials in the URL (`https://user:key@host`) are rejected: a keyed endpoint
@@ -290,6 +318,7 @@ struct WireConfig {
     voice_device: Option<String>,
     voice_responses: bool,
     sound_ducking: bool,
+    gemini_model: Option<String>,
 }
 
 impl Default for WireConfig {
@@ -323,6 +352,7 @@ impl From<&Config> for WireConfig {
             voice_device: config.voice_device.clone(),
             voice_responses: config.voice_responses,
             sound_ducking: config.sound_ducking,
+            gemini_model: config.gemini_model.clone(),
         }
     }
 }
@@ -359,6 +389,7 @@ impl TryFrom<WireConfig> for Config {
             voice_device: wire.voice_device,
             voice_responses: wire.voice_responses,
             sound_ducking: wire.sound_ducking,
+            gemini_model: wire.gemini_model,
         };
 
         config.validate()?;
