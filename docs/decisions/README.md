@@ -44,3 +44,4 @@
 | `0014-voice-in-settings-window.md` | Выбор микрофона, тест (уровни без Gemini) и распознавание команды в окне настроек через общий путь `voice.rs`, без плана и подписи |
 | `0015-transcript-in-recognition-test.md` | Расшифровка сказанного в окне: отдельный запрос Gemini со своей схемой, очистка и `Transcript` с скрытым `Debug`; намерение не затрагивает |
 | `0016-signed-app-bundle.md` | Подписанный `UroPay.app` (Apple Development + профиль) для data-protection keychain с Touch ID; `scripts/build_app.sh` |
+| `0017-wake-word-overlay.md` | Wake word «Уро» локально через Vosk (первое слово, без грамматики), плашка «Слушаю» с карточкой через `flow::Confirm`, ключ Gemini без Touch ID |

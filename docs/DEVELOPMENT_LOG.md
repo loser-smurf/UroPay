@@ -1366,3 +1366,89 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
   `UroPay.app/Contents/MacOS/uropay settings` — exit 0.
 - **Не проверено:** запись и чтение ключа в data-protection keychain и промпт Touch ID —
   первый реальный ввод ключа делает разработчик.
+
+### 2026-12-04 — `scripts/run.sh`: запуск одной командой
+
+- `./scripts/run.sh` собирает и подписывает `UroPay.app` (`build_app.sh`), останавливает
+  процессы из этого бандла (иначе старый экземпляр держит `menubar.lock` и новая сборка сразу
+  выходит), запускает `open target/UroPay.app` и печатает `uropay settings`.
+- `./scripts/run.sh <команда>` выполняет `uropay <команда>` из подписанного бандла, например
+  `./scripts/run.sh app` — голосовой агент с карточкой и Touch ID. `NO_BUILD=1` пропускает сборку.
+- Проверено: `bash -n`; полный прогон — сборка, подпись, запуск, сводка (кошелёк и Gemini
+  отсутствуют); повторный прогон с `NO_BUILD=1` — старый процесс остановлен, запущен один новый.
+- **Не проверено:** голос и Touch ID через бандл — нужны ключи разработчика. Wake word «Уро»
+  не реализован: ждёт решения по запуску Vosk (`libvosk.dylib`).
+
+### 2026-12-04 — голосовой вызов «Уро» и плашка «Слушаю» (6.6, 7.2, 7.4; ADR 0017)
+
+**Замер до реализации** (прототип вне репозитория; запуск `libvosk` разрешён разработчиком,
+первый прогон с грамматикой он выполнил сам): малая русская модель слышит «Уро» как «ура»;
+грамматика `["уро","юро","[unk]"]` даёт «уро» с уверенностью 1.00 и на контрольных фразах
+без него — отвергнута. Выбрано свободное распознавание и проверка первого слова.
+
+**Сделано**
+
+- `uropay-voice::wake` — `is_wake_phrase` (первое слово ∈ «ура/уро/юро»), целочисленный
+  `Resampler` в 16 кГц; `ipc`: управление `resume`, событие `wake`.
+- `voice-listener --wake-model <dir>` за фичей `wake` (`build.rs`, `VOSK_LIB_DIR`, rpath
+  `@executable_path/../Frameworks`): на вызов — событие `wake` без текста и звука, до `resume`
+  микрофон игнорируется.
+- `flow::Confirm` (`Terminal` — набрать `yes`) и `send_transfer_confirmed_by` /
+  `send_swap_confirmed_by`; `send_transfer`/`send_swap` работают как раньше.
+- `menubar::wake::Supervisor` — wake-listener в фоне, ограниченный перезапуск, пункт меню
+  «Слушать «Уро»»; `menubar::overlay` — плашка `uropay menubar --overlay`.
+- `MacKeychain::store`: кошелёк — `WhenPasscodeSetThisDeviceOnly` + `USER_PRESENCE`, Gemini —
+  `WhenUnlockedThisDeviceOnly` без Touch ID; `portfolio::balance_lines` для плашки.
+- `scripts/fetch_vosk.sh` (SHA-256, `@rpath`), `build_app.sh` (фича `wake`, `Frameworks`,
+  подпись библиотеки, `NO_WAKE=1`), `run.sh` (подсказки по голосу).
+
+**Проверки (фактически выполнены)**
+
+| Проверка | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok |
+| `VOSK_LIB_DIR=… cargo clippy -p voice-listener --all-targets --features wake -- -D warnings` | ok |
+| `cargo test --workspace --no-fail-fast` | 359 passed, **3 failed** (те же `uropay-voice`, были до изменений), 8 ignored |
+| `scripts/fetch_vosk.sh` | обе загрузки сверены по SHA-256; `otool -D` → `@rpath/libvosk.dylib` |
+| `./scripts/run.sh` | сборка, подпись (`codesign --verify --deep --strict` ok), значок + `voice-listener --wake-model …` запущены из бандла |
+| Первое срабатывание | плашка (`menubar --overlay`) и её listener запустились после звука у микрофона; источник звука не установлен (микрофон — AirPods разработчика) |
+| `uropay menubar --overlay` отдельно | открылась, речи нет, закрылась сама через 8 с, exit 0 |
+
+**Не проверено**
+
+- «Уро» живым голосом, задержка до плашки, частота ложных срабатываний: `say` уходил в
+  AirPods, микрофон его не слышал.
+- Gemini, карточка в плашке, Touch ID и отправка: в Keychain нет ключа Gemini и кошелька.
+- Вид плашки: снимки экрана недоступны (нет разрешения Screen Recording).
+
+**Коммит:** не сделан, ждёт разрешения разработчика.
+
+### 2026-12-04 — контакты: ENS, импорт из «Контактов» macOS, раздел в настройках (9.2, 7.8)
+
+**Сделано**
+
+- `uropay_intent::Target` — контакт указывает на адрес или ENS-имя `*.eth`; формат
+  `contacts.json` прежний (поле `address` хранит и то и другое), версия 1 читается как раньше.
+  `Book::lookup` возвращает цель; `Book::resolve` по-прежнему только адрес.
+- `intent::resolve_recipient` → `Resolved { address, ens, label }`; `flow_target()` отдаёт ENS
+  **именем**, поэтому `flow::send_transfer*` перерешает и перепроверит его под lock. До этого
+  `uropay app` передавал в `flow` уже разрешённый адрес, и перепроверка ENS из команды не
+  срабатывала — исправлено попутно (и в плашке).
+- `macos_contacts`: пакетный JXA (`people.name()/firstName()/nickname()/note()/urls.value()`),
+  из заметок и ссылок — только `0x`+40 hex и `.eth`; контакт с двумя целями пропускается;
+  имя без фамилии и никнейм — только если уникальны; `import_into` не перезаписывает.
+- Окно настроек: раздел «Контакты» — список, добавление (имя + адрес/ENS), удаление с
+  подтверждением, «Импорт из «Контактов» macOS» в рабочем потоке. `contacts --add` принимает ENS.
+- `Info.plist`: `NSAppleEventsUsageDescription`, `NSContactsUsageDescription`.
+
+**Проверки (фактически выполнены)**
+
+| Проверка | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok |
+| `cargo test --workspace --no-fail-fast` | 362 passed, **3 failed** (те же `uropay-voice`), 8 ignored |
+| JXA-запрос к «Контактам» (только счётчики, без данных) | AppleEvent timed out (-1712) через 120 с — вероятно, ждал разрешения Automation |
+
+**Не проверено:** живой импорт, вид раздела «Контакты», ENS-контакт до подписи.
