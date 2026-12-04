@@ -75,7 +75,7 @@ UroPay 0.1.0 — bootstrap build.
 Network: Ethereum Sepolia (chain id 11155111)
 Slippage: 100 bps
 Limits: per payment $15.00 / per day $50.00
-RPC: not configured
+RPC:       default (PublicNode, public Sepolia node)
 Read-only: `uropay check` verifies the endpoint, `uropay balance` reads balances.
 Wallet, voice and transactions are not wired up yet.
 ```
@@ -107,7 +107,7 @@ Wallet, voice and transactions are not wired up yet.
 | `slippage_bps` | `100` (1%) | `1..=500`; `0` отклоняется — такой свап ревертится |
 | `limits.per_payment_cents` | `1500` ($15) | `> 0` и `<= daily_cents` |
 | `limits.daily_cents` | `5000` ($50) | `>= per_payment_cents` |
-| `rpc_url` | `null` | только `https://` или loopback; креденшелы в URL отклоняются |
+| `rpc_url` | `null` → `https://ethereum-sepolia-rpc.publicnode.com` | только `https://` или loopback; креденшелы в URL отклоняются; без своего URL — публичный узел PublicNode (chain ID всё равно проверяется) |
 
 Файла нет — нормальный первый запуск: дефолты, файл не создаётся. Дефолты $15/$50 согласованы
 с демо-переводом $10: демонстрация обязана проходить на чистой конфигурации. **Секретов в конфиге

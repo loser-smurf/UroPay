@@ -1531,3 +1531,129 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
 - Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 373 passed, **3 failed**
   (те же `uropay-voice`), 8 ignored. Бандл пересобран; плашка «Listening…» открыта поверх
   полноэкранного VS Code на текущем Space (скриншот).
+
+### 2026-12-04 — точность распознавания голосовых команд
+
+- Разработчик: модель слышит «чуть другое», чем сказано.
+- `uropay_voice::condition`: перед отправкой снимается постоянная составляющая, громкая часть
+  речи (99,9-й процентиль) поднимается до ≈ −3 dBFS, усиление 1×…8×, целые числа. Используется
+  в `voice::capture_intent` и `voice::recognize`.
+- `SILENCE_AFTER_SPEECH_MS` 800 → 1 200: пауза между словами не обрывает команду.
+- Gemini: расшифровка получает контекст команды кошельку и имена контактов
+  (`Client::transcribe_with_contacts`, дополнение к ADR 0018); подсказка разбора — доллары →
+  USDC, эфир → ETH, русские глаголы, числа словами, имя в именительном падеже.
+- Починены три теста `uropay-voice`, падавшие с начала сессии: ошибки были в самих тестах
+  (1200/30 без округления вверх, устаревшее ожидание пустой записи при `NoSpeech`, позиция
+  сэмпла в WAV), код не менялся.
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — **384 passed, 0 failed**,
+  8 ignored. Бандл пересобран `./scripts/run.sh`.
+- **Не проверено:** живое качество распознавания — проверяет разработчик голосом.
+
+### 2026-12-04 — «the answer has an unknown field» от Gemini
+
+- Плашка: «the model's answer is not a supported intent: the answer has an unknown field».
+  Причина: одна схема ответа на все действия, модель заполняет поля чужих действий `null`/`""`.
+- `Intent::from_model_json`: `null` и пустые строки считаются отсутствующими полями; поле с
+  содержимым вне действия — по-прежнему отказ (дополнение к ADR 0009). В подсказку добавлено
+  «только поля выбранного действия».
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 385 passed, 0 failed,
+  8 ignored. Бандл пересобран.
+- **Не проверено:** точный ответ модели в этом случае не виден (JSON показывается только после
+  успешного разбора); если ошибка повторится, лишнее поле было с содержимым.
+
+### 2026-12-04 — захват звука
+
+- `voice-listener`: `sync_channel` на 256 кусков, `try_send` из callback, счётчик отброшенного
+  (`dropped_chunks` в `done` и в логе); выбранный микрофон не найден → предупреждение и
+  системный по умолчанию, имя устройства в `armed`; формат `I32`; `level_dbfs` записанной
+  команды в `done` и в логе.
+- `uropay_voice::to_send_rate` (ресэмплер «Уро», целые числа) — команда уходит в Gemini в
+  16 кГц, затем `condition`.
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 389 passed, 0 failed,
+  8 ignored. Бандл пересобран (listener с `wake`), фоновое прослушивание запущено;
+  `voice-listener --device no-such-mic` — предупреждение и выбор AirPods Pro по умолчанию.
+- **Не проверено:** живая запись команды голосом.
+
+### 2026-12-04 — снова «unknown field»: схема по действиям
+
+- Разработчик: «Отправь Vitalik 10 долларов» → «the answer has an unknown field». Значит,
+  лишнее поле было непустым; вероятная причина — общая схема со всеми полями всех действий.
+- `gemini::schema` — `anyOf`: перевод (`recipient`, `token`, `amount`), обмен (`token_in`,
+  `token_out`, `amount_in`, `slippage_bps`), баланс/unsupported (`action`); `token` — только
+  `ETH`/`USDC`. `expect_keys`: `0`/`false` в чужом поле — незаполненное.
+- `Understood::intent` теперь `Result`: отклонённый ответ возвращается вместе с ошибкой,
+  очищенный `redact::scrub`; плашка показывает его под «Показать JSON».
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 390 passed, 0 failed,
+  8 ignored. Бандл пересобран.
+- **Не проверено:** принимает ли `gemini-3.5-flash-lite` схему с `anyOf` (при отказе — повтор
+  без JSON-режима) и живой ответ на ту же фразу.
+
+### 2026-12-04 — плашка: RPC не настроен
+
+- Разработчик: «переведи Виталику 50 долларов» → «no RPC endpoint configured». Распознавание
+  и разбор прошли; `rpc_url` в конфигурации пуст.
+- Плашка: экран «Нужна настройка» обобщён (`Stage::NeedsSetup(title, detail)`); для
+  `Error::RpcNotConfigured` — «Нужен RPC-узел Sepolia», путь в окне настроек и кнопка
+  «Открыть настройки». RPC по умолчанию не добавлялся.
+- Проверки: fmt, clippy ok; тесты `uropay` — ok. Бандл пересобран.
+
+### 2026-12-04 — RPC Sepolia по умолчанию
+
+- Разработчик попросил адрес тестнета по умолчанию. Проверены публичные узлы (`eth_chainId`):
+  PublicNode — `0xaa36a7` (11155111); dRPC — только платный тариф; rpc.sepolia.org — 404.
+- `config::DEFAULT_RPC_URL = https://ethereum-sepolia-rpc.publicnode.com`,
+  `Config::rpc_endpoint()` — свой URL или этот; `rpc_url` в файле по-прежнему `null` по
+  умолчанию. `ChainClient::connect` проверяет chain ID, так что сеть по умолчанию не может
+  быть другой. `uropay settings` и окно показывают «по умолчанию (PublicNode)».
+- Публичный узел видит IP и адреса запросов — как любой RPC; свой узел задаётся в настройках.
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 391 passed, 0 failed,
+  8 ignored; `./scripts/run.sh check` без настроек — «RPC reachable; chain id 11155111».
+
+### 2026-12-04 — скорость обработки команды
+
+- Замеры: старт `voice-listener` до `recording` — 0,2 с; один RPC-запрос к PublicNode —
+  ~85 мс; `uropay check` — 0,21–0,24 с. Gemini не замерялся (ключа у агента нет).
+- Gemini: `generationConfig.thinkingConfig.thinkingLevel = "minimal"` — короткой команде не
+  нужно рассуждение, а у моделей с рассуждением оно занимает большую часть ответа (и бюджет
+  `maxOutputTokens`). HTTP 400 о `thinking` — повтор без настройки, и клиент больше её не
+  шлёт; затем прежний повтор без JSON-режима. Не более трёх попыток.
+- RPC: `holdings` (ETH, USDC, nonce) и `fees` (base fee, priority fee) читаются параллельно
+  (`tokio::try_join!`), в `flow` — и друг с другом: до карточки одна волна вместо пяти
+  последовательных запросов, после подтверждения — одна вместо трёх. `tokio` в `uropay-chain`
+  перенесён из dev-зависимостей (тот же пакет, `Cargo.lock` без новых версий).
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 392 passed, 0 failed,
+  8 ignored; `uropay check` после — 0,18–0,21 с. Бандл пересобран.
+- **Не проверено:** ускорение ответа Gemini и принятие `thinkingLevel: minimal` моделью
+  `gemini-3.5-flash-lite` (при отказе — повтор без настройки).
+
+### 2026-12-04 — Gemini HTTP 503: повтор при перегрузке
+
+- Разработчик: «Переведи Vitalik 1 доллар.» → «Gemini rejected the request (HTTP 503): This
+  model is currently experiencing high demand…».
+- `Client::ask`: 500/502/503/504 → `Posted::Overloaded`, повтор того же запроса после 0,6 с и
+  1,4 с; дальше `Error::GeminiOverloaded` (RU: «Gemini сейчас перегружен (повторил запрос, не
+  помогло); попробуйте через минуту», вид `Network`). 4xx не повторяются.
+- `tokio` в `uropay-intent` перенесён из dev-зависимостей; у workspace-зависимости добавлена
+  фича `time`. `Cargo.lock` не изменился.
+- Задания: `docs/prompts/018-command-speed.md` (ускорение) и `019-gemini-overload-retry.md`.
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 393 passed, 0 failed,
+  8 ignored. Бандл пересобран.
+- **Не проверено:** живой 503 — зависит от нагрузки на стороне Google.
+
+### 2026-12-04 — «failed to decode signed transaction»: подпись в RLP
+
+- Разработчик: «Переведи Vitalik 1 доллар.» → Touch ID → «RPC request rejected by the node
+  (code -32602): failed to decode signed transaction».
+- Причина — `WalletKey::sign_eip1559`: `y_parity`, `r`, `s` кодировались как байтовые строки.
+  `y_parity = 0` давал `0x00` вместо `0x80`, а `r`/`s` с ведущим нулевым байтом сохраняли
+  его — неканонические целые RLP, узел отказывается декодировать (≈ половина подписей).
+  Теперь все три — `rlp_uint` (минимальный big-endian, ноль — пустая строка).
+- Прежний тест `a_signature_recovers_the_signer` читал поля в старом формате (`fields[9][0]`,
+  ровно 32 байта `r`/`s`) и поэтому не ловил ошибку; переписан. Новый
+  `y_parity_r_and_s_are_canonical_rlp_integers`: 64 подписи, обе чётности, нет ведущих нулей.
+- Отклонённая транзакция `0x9739bb6a…0895` (nonce 12): `eth_getTransactionByHash` → `null`,
+  в сеть не ушла. В журнале — `unknown`, в `limits.json` зарезервирован $1 на сегодня (так
+  `flow` обращается с любой ошибкой отправки); файлы состояния не трогались.
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 394 passed, 0 failed,
+  8 ignored. Бандл пересобран.
+- **Не проверено:** живая отправка исправленной подписью — делает разработчик.

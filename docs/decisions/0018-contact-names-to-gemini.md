@@ -41,6 +41,10 @@
   `without_usable_names_the_body_is_the_plain_one`, `at_most_the_cap_of_names_is_sent`,
   а также прежний `the_request_carries_only_the_audio_and_a_fixed_prompt`.
 
+**Дополнение 2026-12-04.** Тот же отфильтрованный список имён теперь уходит и в запрос
+расшифровки (`Client::transcribe_with_contacts`), чтобы имена в тексте писались как в книге.
+Новых данных в Google не уходит: это тот же список в той же голосовой команде.
+
 ## Альтернативы
 
 | Вариант | Почему нет |
