@@ -79,6 +79,9 @@ pub struct MenubarArgs {
     /// Opens the settings window instead of the menu-bar item (used by the menu itself).
     #[arg(long, hide = true)]
     pub window: bool,
+    /// Opens the «Слушаю» panel after the wake word (started by the menu-bar item itself).
+    #[arg(long, hide = true, conflicts_with = "window")]
+    pub overlay: bool,
 }
 
 /// Arguments of `uropay send`.

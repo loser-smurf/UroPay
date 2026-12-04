@@ -6,6 +6,8 @@
 //!   A second launch exits quietly instead of adding a second icon.
 //! - "Settings and keys…" spawns `uropay menubar --window`; while that window is open, a
 //!   second click does not open another one.
+//! - "Listen for «Uro»" (on by default when the model is installed) keeps a wake-word
+//!   listener running; «Уро» opens the panel (`super::wake`, ADR 0017).
 //!
 //! This process holds no secret and reads no key.
 
@@ -14,7 +16,7 @@ use std::process::{Child, Command};
 use std::sync::Mutex;
 
 use fs2::FileExt;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
@@ -26,6 +28,7 @@ use uropay_core::{config, Config, Locale};
 
 use super::icon;
 use super::text::{labels, Labels};
+use super::wake;
 
 /// Lock file name inside the UroPay data directory.
 const LOCK_FILE: &str = "menubar.lock";
@@ -57,16 +60,21 @@ pub fn run() -> Result<(), String> {
         }
     }));
 
-    let ru = Config::load_or_default(&config::default_path().map_err(|e| e.to_string())?)
-        .map(|config| config.locale == Locale::Ru)
-        .unwrap_or(false);
+    let loaded = Config::load_or_default(&config::default_path().map_err(|e| e.to_string())?).ok();
+    let ru = loaded
+        .as_ref()
+        .is_some_and(|config| config.locale == Locale::Ru);
+    let device = loaded.and_then(|config| config.voice_device);
+    let model = wake::model_dir().filter(|dir| wake::model_present(dir));
 
     let mut app = TrayApp {
         labels: labels(ru),
         tray: None,
         open_id: None,
         quit_id: None,
+        wake_item: None,
         window: None,
+        wake: model.map(|model| wake::Supervisor::start(model, device)),
         _lock: lock,
     };
     event_loop
@@ -98,8 +106,12 @@ struct TrayApp {
     tray: Option<TrayIcon>,
     open_id: Option<MenuId>,
     quit_id: Option<MenuId>,
+    /// "Listen for «Uro»" check item.
+    wake_item: Option<CheckMenuItem>,
     /// The settings window process, if one was started.
     window: Option<Child>,
+    /// The wake-word listener; `None` when the model is not installed.
+    wake: Option<wake::Supervisor>,
     _lock: File,
 }
 
@@ -109,10 +121,16 @@ impl TrayApp {
         let header = MenuItem::new(self.labels.menu_header, false, None);
         let open = MenuItem::new(self.labels.menu_open, true, None);
         let quit = MenuItem::new(self.labels.menu_quit, true, None);
+        let listen = if self.wake.is_some() {
+            CheckMenuItem::new(self.labels.menu_wake, true, true, None)
+        } else {
+            CheckMenuItem::new(self.labels.menu_wake_missing, false, false, None)
+        };
         let menu = Menu::new();
         menu.append_items(&[
             &header,
             &PredefinedMenuItem::separator(),
+            &listen,
             &open,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -131,6 +149,7 @@ impl TrayApp {
 
         self.open_id = Some(open.id().clone());
         self.quit_id = Some(quit.id().clone());
+        self.wake_item = Some(listen);
         self.tray = Some(tray);
         Ok(())
     }
@@ -173,9 +192,18 @@ impl ApplicationHandler<MenuEvent> for TrayApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: MenuEvent) {
         if self.open_id.as_ref() == Some(&event.id) {
             self.open_window();
+        } else if let Some(item) = self
+            .wake_item
+            .as_ref()
+            .filter(|item| item.id() == &event.id)
+        {
+            if let Some(wake) = &self.wake {
+                wake.set_enabled(item.is_checked());
+            }
         } else if self.quit_id.as_ref() == Some(&event.id) {
             // The settings window is a separate process and is left alone: it may be in the
             // middle of a Keychain write.
+            self.wake = None; // stops the listener and releases the microphone
             self.tray = None;
             event_loop.exit();
         }

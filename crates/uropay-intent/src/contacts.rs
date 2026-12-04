@@ -12,6 +12,10 @@
 //! - a name absent is [`Error::ContactNotFound`], never a guess;
 //! - addresses are parsed on load, so a damaged file fails whole instead of half-resolving.
 //!
+//! A contact points either at an address or at an ENS name (`vitalik.eth`). An ENS contact is
+//! **not** turned into an address here: the caller resolves it on chain and `flow` resolves it
+//! again under the lock before the key is read (stage 5.7), so a moved name asks again.
+//!
 //! The file lives next to the config (`contacts.json`, mode `0600`) and contains public
 //! data only; the private key is still only in the Keychain.
 
@@ -37,8 +41,50 @@ pub const MAX_CONTACTS: usize = 256;
 pub struct Contact {
     /// The name the user says.
     pub name: String,
-    /// The address, as a checksummed string on disk.
+    /// The target: a checksummed address or a lowercase ENS name, as a string on disk.
     pub address: String,
+}
+
+/// Where a contact points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A fixed, non-zero address.
+    Address(Recipient),
+    /// An ENS name (`*.eth`, lowercase ASCII), resolved on chain at payment time.
+    Ens(String),
+}
+
+impl Target {
+    /// Parses `0x…` (a valid, non-zero address) or `name.eth` (a valid ENS name).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ContactsInvalid`] for anything else, [`Error::ZeroRecipient`] for the zero
+    /// address, the address errors of [`uropay_core::address::parse`].
+    pub fn parse(text: &str) -> Result<Self> {
+        let text = text.trim();
+        if text.starts_with("0x") || text.starts_with("0X") {
+            return Ok(Self::Address(Recipient::new(uropay_core::address::parse(
+                text,
+            )?)?));
+        }
+        let lower = text.to_ascii_lowercase();
+        if lower.ends_with(".eth") && crate::intent::validate_ens_name(&lower).is_ok() {
+            return Ok(Self::Ens(lower));
+        }
+        Err(Error::ContactsInvalid {
+            reason: "a contact needs a 0x address or an ENS name ending in .eth",
+        })
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Address(address) => write!(f, "{address}"),
+            Self::Ens(name) => f.write_str(name),
+        }
+    }
 }
 
 /// The address book, ready to resolve names.
@@ -131,13 +177,28 @@ impl Book {
         })
     }
 
-    /// Resolves a name to exactly one address.
+    /// Resolves a name to exactly one address. An ENS contact is refused here: use
+    /// [`Book::lookup`] and resolve the name on chain.
+    ///
+    /// # Errors
+    ///
+    /// As [`Book::lookup`], plus [`Error::ContactsInvalid`] for an ENS contact.
+    pub fn resolve(&self, name: &str) -> Result<Recipient> {
+        match self.lookup(name)? {
+            Target::Address(address) => Ok(address),
+            Target::Ens(_) => Err(Error::ContactsInvalid {
+                reason: "this contact is an ENS name; it is resolved on chain",
+            }),
+        }
+    }
+
+    /// Finds exactly one contact by name and returns where it points.
     ///
     /// # Errors
     ///
     /// [`Error::ContactNotFound`] when nothing matches and [`Error::ContactAmbiguous`] when
-    /// more than one entry has that name. Neither case returns an address.
-    pub fn resolve(&self, name: &str) -> Result<Recipient> {
+    /// more than one entry has that name. Neither case returns a target.
+    pub fn lookup(&self, name: &str) -> Result<Target> {
         let wanted = name.trim();
         let matches: Vec<&Contact> = self
             .contacts
@@ -147,7 +208,7 @@ impl Book {
 
         match matches.as_slice() {
             [] => Err(Error::ContactNotFound),
-            [contact] => Recipient::new(uropay_core::address::parse(&contact.address)?),
+            [contact] => Target::parse(&contact.address),
             many => Err(Error::ContactAmbiguous { count: many.len() }),
         }
     }
@@ -225,6 +286,15 @@ impl Book {
     /// [`Error::ContactsInvalid`] for an unusable name or address and for a duplicate name,
     /// [`Error::ZeroRecipient`] for the zero address.
     pub fn add(&mut self, name: &str, address: &Recipient) -> Result<()> {
+        self.add_target(name, &Target::Address(*address))
+    }
+
+    /// Adds a contact pointing at an address or an ENS name.
+    ///
+    /// # Errors
+    ///
+    /// As [`Book::add`].
+    pub fn add_target(&mut self, name: &str, target: &Target) -> Result<()> {
         let name = name.trim();
         validate_name(name)?;
         if self
@@ -244,7 +314,7 @@ impl Book {
 
         self.contacts.push(Contact {
             name: name.to_string(),
-            address: address.to_string(),
+            address: target.to_string(),
         });
         Ok(())
     }
@@ -259,7 +329,7 @@ impl Book {
                     reason: "an entry has an unusable name",
                 });
             }
-            Recipient::new(uropay_core::address::parse(&contact.address)?)?;
+            Target::parse(&contact.address)?;
         }
         Ok(())
     }
@@ -287,8 +357,48 @@ fn validate_name(name: &str) -> Result<()> {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-    use super::{Book, MAX_CONTACTS};
+    use super::{Book, Target, MAX_CONTACTS};
     use uropay_core::{Error, ErrorKind, Recipient};
+
+    #[test]
+    fn a_contact_can_point_at_an_ens_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contacts.json");
+        let mut book = Book::default();
+        book.add_target("Виталик", &Target::parse("Vitalik.ETH").unwrap())
+            .unwrap();
+        book.save(&path).unwrap();
+
+        let book = Book::load(&path).unwrap();
+        assert_eq!(
+            book.lookup("виталик").unwrap(),
+            Target::Ens("vitalik.eth".to_owned())
+        );
+        // The address-only resolver never turns a name into an address by itself.
+        assert!(matches!(
+            book.resolve("Виталик").unwrap_err(),
+            Error::ContactsInvalid { .. }
+        ));
+    }
+
+    #[test]
+    fn a_target_is_an_address_or_a_dot_eth_name_and_nothing_else() {
+        assert!(matches!(
+            Target::parse(" 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 "),
+            Ok(Target::Address(_))
+        ));
+        for bad in [
+            "",
+            "vitalik",
+            "example.com",
+            "-bad.eth",
+            "вита.eth",
+            "0x1234",
+            "0x0000000000000000000000000000000000000000",
+        ] {
+            assert!(Target::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     const ADDRESS: &str = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
     const OTHER: &str = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf";

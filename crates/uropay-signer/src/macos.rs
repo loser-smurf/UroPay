@@ -5,8 +5,12 @@
 //! - the wallet item is created with `SecAccessControl` + `USER_PRESENCE`, so the **OS**
 //!   requires the user to be present; a read without authorization is refused by macOS, not by
 //!   our code;
-//! - the item is `AccessibleWhenPasscodeSetThisDeviceOnly`: not synced to iCloud, not in
-//!   device backups, only on this machine with a passcode set;
+//! - the wallet item is `AccessibleWhenPasscodeSetThisDeviceOnly`: not synced to iCloud, not
+//!   in device backups, only on this machine with a passcode set;
+//! - other items (the Gemini key) are `AccessibleWhenUnlockedThisDeviceOnly` **without**
+//!   presence (ADR 0017): they are read for every voice command, and Touch ID belongs to
+//!   signing a payment, not to asking a model what was said. Still this device only, never
+//!   synced, and only for this signed app's access group;
 //! - errors are mapped from `errSec*` codes, so "the user cancelled" stays distinguishable from
 //!   "the keychain is broken";
 //! - nothing here prints a secret or an endpoint;
@@ -19,6 +23,7 @@
 //! What is deliberately not here yet: wiring a caller-supplied `LAContext` so the prompt names
 //! the operation (stage 4.4). Until then the prompt uses the system default text.
 
+use security_framework::access_control::{ProtectionMode, SecAccessControl};
 use security_framework::item::{ItemClass, ItemSearchOptions};
 use security_framework::passwords::{
     delete_generic_password_options, generic_password, set_generic_password_options,
@@ -28,7 +33,7 @@ use zeroize::Zeroizing;
 
 use uropay_core::{Error, Result};
 
-use crate::store::{store_error, Item, KeychainStore};
+use crate::store::{store_error, Item, KeychainStore, SERVICE_WALLET};
 
 /// `errSecItemNotFound`.
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
@@ -50,6 +55,32 @@ fn item_options(item: Item) -> PasswordOptions {
     options
 }
 
+/// Whether reading `item` needs the user to be present (Touch ID or the device passcode).
+///
+/// Only the wallet key: reading it is the moment a transaction gets signed (ADR 0006).
+/// The Gemini key is read for every voice command and stays without a prompt (ADR 0017).
+#[must_use]
+pub fn requires_presence(item: Item) -> bool {
+    item.service == SERVICE_WALLET
+}
+
+/// Protection class and access-control flags for a new item.
+fn access_policy(item: Item) -> (ProtectionMode, AccessControlOptions) {
+    if requires_presence(item) {
+        // Presence: biometry or the device passcode. Not `BIOMETRY_CURRENT_SET`, so a new
+        // fingerprint enrollment does not destroy the key (ADR 0006).
+        (
+            ProtectionMode::AccessibleWhenPasscodeSetThisDeviceOnly,
+            AccessControlOptions::USER_PRESENCE,
+        )
+    } else {
+        (
+            ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly,
+            AccessControlOptions::empty(),
+        )
+    }
+}
+
 /// The user's login keychain.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacKeychain;
@@ -69,9 +100,10 @@ impl KeychainStore for MacKeychain {
         }
 
         let mut options = item_options(item);
-        // Presence: biometry or the device passcode. Not `BIOMETRY_CURRENT_SET`, so a new
-        // fingerprint enrollment does not destroy the key (ADR 0006).
-        options.set_access_control_options(AccessControlOptions::USER_PRESENCE);
+        let (protection, flags) = access_policy(item);
+        let access = SecAccessControl::create_with_protection(Some(protection), flags.bits())
+            .map_err(|error| map_error(error.code()))?;
+        options.set_access_control(access);
         options.set_label("UroPay");
         options.set_access_synchronized(Some(false));
 
@@ -126,8 +158,22 @@ fn map_error(code: i32) -> Error {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-    use super::map_error;
+    use super::{access_policy, map_error, requires_presence};
+    use crate::store::Item;
+    use security_framework::passwords::AccessControlOptions;
     use uropay_core::Error;
+
+    #[test]
+    fn only_the_wallet_key_needs_touch_id() {
+        assert!(requires_presence(Item::WALLET));
+        assert!(requires_presence(Item::WALLET_STAGING));
+        assert!(!requires_presence(Item::GEMINI_KEY));
+        assert_eq!(
+            access_policy(Item::WALLET).1,
+            AccessControlOptions::USER_PRESENCE
+        );
+        assert!(access_policy(Item::GEMINI_KEY).1.is_empty());
+    }
 
     #[test]
     fn status_codes_map_to_the_store_contract() {

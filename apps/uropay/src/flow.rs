@@ -123,35 +123,54 @@ impl Drop for WalletLock {
     }
 }
 
-/// Shows the card and requires the user to type [`CONFIRM_WORD`].
+/// Who shows the operation card and takes the explicit "yes".
 ///
-/// Anything else — an empty line, `no`, EOF — is a cancellation. There is no "yes by
-/// default" and no timeout that answers yes.
-fn present_and_confirm(lines: &[String], locale: uropay_core::Locale) -> Result<()> {
-    for line in lines {
-        println!("{line}");
-    }
-    print!("\n{}", crate::i18n::labels(locale).confirm_prompt);
-    std::io::stdout()
-        .flush()
-        .map_err(|source| Error::StateWrite {
-            path: "stdout".into(),
-            source,
-        })?;
+/// The terminal asks for [`CONFIRM_WORD`]; the voice overlay shows the card and waits for a
+/// click on "Confirm". Either way the answer is an explicit act of the user: there is no
+/// "yes by default" and no timeout that answers yes. A refusal is [`Error::AuthCancelled`]
+/// and happens before the lock, the reserve and the key — Touch ID comes after it.
+pub trait Confirm: Sync {
+    /// Shows `card` and returns `Ok(())` only on an explicit confirmation.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AuthCancelled`] for anything but a confirmation; I/O errors as they are.
+    fn confirm(&self, card: &[String], locale: uropay_core::Locale) -> Result<()>;
+}
 
-    let mut answer = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut answer)
-        .map_err(|source| Error::StateRead {
-            path: "stdin".into(),
-            source,
-        })?;
+/// The terminal: prints the card and requires the user to type [`CONFIRM_WORD`].
+///
+/// Anything else — an empty line, `no`, EOF — is a cancellation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Terminal;
 
-    if is_confirmation(&answer) {
-        Ok(())
-    } else {
-        Err(Error::AuthCancelled)
+impl Confirm for Terminal {
+    fn confirm(&self, lines: &[String], locale: uropay_core::Locale) -> Result<()> {
+        for line in lines {
+            println!("{line}");
+        }
+        print!("\n{}", crate::i18n::labels(locale).confirm_prompt);
+        std::io::stdout()
+            .flush()
+            .map_err(|source| Error::StateWrite {
+                path: "stdout".into(),
+                source,
+            })?;
+
+        let mut answer = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut answer)
+            .map_err(|source| Error::StateRead {
+                path: "stdin".into(),
+                source,
+            })?;
+
+        if is_confirmation(&answer) {
+            Ok(())
+        } else {
+            Err(Error::AuthCancelled)
+        }
     }
 }
 
@@ -292,6 +311,22 @@ pub async fn send_transfer(
     amount: &str,
     token: &str,
 ) -> Result<Outcome> {
+    send_transfer_confirmed_by(config, to, ens, amount, token, &Terminal).await
+}
+
+/// [`send_transfer`] with the card shown and confirmed by `confirm` instead of the terminal.
+///
+/// # Errors
+///
+/// As [`send_transfer`].
+pub async fn send_transfer_confirmed_by(
+    config: &Config,
+    to: Option<&str>,
+    ens: Option<&str>,
+    amount: &str,
+    token: &str,
+    confirm: &dyn Confirm,
+) -> Result<Outcome> {
     let token = Token::from_symbol(token)?;
     let amount = TokenAmount::parse(token, amount)?;
 
@@ -348,7 +383,7 @@ pub async fn send_transfer(
 
     let mut card = transfer_card(&plan, usd, config.locale);
     card.push(crate::i18n::labels(config.locale).checks_passed.to_owned());
-    present_and_confirm(&card, config.locale)?;
+    confirm.confirm(&card, config.locale)?;
 
     let _lock = WalletLock::acquire(&data_dir)?;
 
@@ -511,6 +546,21 @@ async fn recheck_transfer(
 /// Policy, limit, confirmation and RPC errors; a failed approve stops before the swap and
 /// reports the partial result. A revert of either transaction is [`Error::ReceiptReverted`].
 pub async fn send_swap(config: &Config, amount: &str, from: &str, to: &str) -> Result<Outcome> {
+    send_swap_confirmed_by(config, amount, from, to, &Terminal).await
+}
+
+/// [`send_swap`] with the card shown and confirmed by `confirm` instead of the terminal.
+///
+/// # Errors
+///
+/// As [`send_swap`].
+pub async fn send_swap_confirmed_by(
+    config: &Config,
+    amount: &str,
+    from: &str,
+    to: &str,
+    confirm: &dyn Confirm,
+) -> Result<Outcome> {
     let token_in = Token::from_symbol(from)?;
     let token_out = Token::from_symbol(to)?;
     let amount_in = TokenAmount::parse(token_in, amount)?;
@@ -557,7 +607,7 @@ pub async fn send_swap(config: &Config, amount: &str, from: &str, to: &str) -> R
     let simulation = simulate(&network, &plan).await?;
     let mut card = swap_card(&plan, &quote, usd, &simulation, config.locale);
     card.push(crate::i18n::labels(config.locale).checks_passed.to_owned());
-    present_and_confirm(&card, config.locale)?;
+    confirm.confirm(&card, config.locale)?;
 
     let _lock = WalletLock::acquire(&data_dir)?;
 

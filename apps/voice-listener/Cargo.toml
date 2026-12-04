@@ -6,6 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+build = "build.rs"
+
+[features]
+# Wake word «Уро» through a local Vosk model (ADR 0017). Off by default: it links
+# libvosk.dylib, which `scripts/fetch_vosk.sh` downloads and `VOSK_LIB_DIR` points at.
+wake = ["dep:vosk"]
+
 [[bin]]
 name = "voice-listener"
 path = "src/main.rs"
@@ -21,6 +28,7 @@ clap.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+vosk = { version = "0.3.1", optional = true }
 
 [dev-dependencies]
 uropay-voice.workspace = true

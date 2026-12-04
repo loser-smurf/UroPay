@@ -54,7 +54,10 @@ fn main() -> ExitCode {
             .map(|exe| menubar::is_app_bundle_executable(&exe))
             .unwrap_or(false)
     {
-        cli.command = Some(Command::Menubar(cli::MenubarArgs { window: false }));
+        cli.command = Some(Command::Menubar(cli::MenubarArgs {
+            window: false,
+            overlay: false,
+        }));
     }
 
     // AppKit needs the main thread and nothing in the menu bar is async: run it before, and

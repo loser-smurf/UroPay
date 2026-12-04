@@ -6,7 +6,7 @@
 //! addresses, and never overwrites a local contact.
 
 use uropay_core::{config, Config, Error, Locale, Recipient, Result};
-use uropay_intent::Book;
+use uropay_intent::{Book, Target};
 
 use crate::cli::ContactsArgs;
 use crate::macos_contacts;
@@ -59,9 +59,8 @@ pub fn run(config: &Config, args: &ContactsArgs) -> Result<()> {
     let mut book = Book::load(&path)?;
 
     if let Some(name) = &args.add {
-        let address = args.address.as_deref().ok_or(Error::ConfirmationRequired)?;
-        let address: Recipient = address.parse()?;
-        book.add(name, &address)?;
+        let target = args.address.as_deref().ok_or(Error::ConfirmationRequired)?;
+        book.add_target(name, &Target::parse(target)?)?;
         book.save(&path)?;
         say(
             config,
@@ -110,33 +109,19 @@ pub fn run(config: &Config, args: &ContactsArgs) -> Result<()> {
     Ok(())
 }
 
-/// Imports names and Ethereum addresses from macOS Contacts, never overwriting local data.
+/// Imports names with an address or an ENS name from macOS Contacts, never overwriting.
 fn import_macos(config: &Config, path: &std::path::Path) -> Result<()> {
-    let imported = macos_contacts::import()?;
-    let mut book = Book::load(path)?;
-    let mut added = 0usize;
-    let mut skipped = 0usize;
-
-    for (name, address) in imported {
-        if book
-            .contacts()
-            .iter()
-            .any(|contact| contact.name.trim().to_lowercase() == name.trim().to_lowercase())
-        {
-            skipped += 1;
-            continue;
-        }
-        match book.add(&name, &address) {
-            Ok(()) => added += 1,
-            Err(_) => skipped += 1,
-        }
-    }
-    book.save(path)?;
-
+    let report = macos_contacts::import_into(path)?;
     say(
         config,
-        &format!("Imported {added} contacts; skipped {skipped} (existing or unusable)."),
-        &format!("Импортировано {added}; пропущено {skipped} (уже есть или непригодны)."),
+        &format!(
+            "Imported {}; skipped {} (existing or unusable), {} with several wallets.",
+            report.added, report.skipped, report.ambiguous
+        ),
+        &format!(
+            "Импортировано {}; пропущено {} (уже есть или непригодны), {} с несколькими кошельками.",
+            report.added, report.skipped, report.ambiguous
+        ),
     );
     Ok(())
 }

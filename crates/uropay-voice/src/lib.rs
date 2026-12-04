@@ -7,6 +7,7 @@
 //!   silence, and stop at the duration limit regardless of what is said;
 //! - [`frame`] writes a plain 16-bit mono WAV from integer samples and defines the stdout
 //!   framing for the listener (`URP1` magic, typed frames, explicit length);
+//! - [`wake`] spots the wake word «Уро» in local recognizer text and resamples to 16 kHz;
 //! - [`ipc`] parses stdin control lines (`start`, `cancel`, `quit`) and builds the event
 //!   JSON. Control goes in on stdin, events and audio out on stdout, logs on stderr.
 //!
@@ -21,6 +22,7 @@
 pub mod frame;
 pub mod ipc;
 pub mod recorder;
+pub mod wake;
 
 pub use frame::{read_frame, wav_16k_mono, write_frame, Frame, OwnedFrame};
 pub use ipc::Control;
@@ -45,6 +47,7 @@ mod tests {
             include_str!("recorder.rs"),
             include_str!("frame.rs"),
             include_str!("ipc.rs"),
+            include_str!("wake.rs"),
         ] {
             for forbidden in ["Keychain", "uropay_signer", "PRIVATE_KEY", "WalletKey"] {
                 assert!(

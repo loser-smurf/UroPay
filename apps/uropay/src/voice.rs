@@ -132,7 +132,7 @@ fn install_cancel_handler() -> Result<()> {
 }
 
 /// Locates the listener binary next to this executable, then in the build tree, then PATH.
-fn listener_command() -> Command {
+pub(crate) fn listener_command() -> Command {
     if let Ok(current) = std::env::current_exe() {
         let beside = current.with_file_name("voice-listener");
         if beside.is_file() {

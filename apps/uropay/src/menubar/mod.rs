@@ -10,6 +10,11 @@
 //!   (`uropay_signer::wallet::import`, `KeychainStore::store`, `Config::save`). It never reads
 //!   a key back and never signs: operations go through `flow` (ADR 0011, "one door").
 //!
+//! - `uropay menubar --overlay` — the «Слушаю» panel. The menu-bar item keeps a
+//!   `voice-listener` in wake mode and starts this panel when it hears «Уро» (ADR 0017). The
+//!   panel records the command, shows the card and sends through `flow` after a click and
+//!   Touch ID.
+//!
 //! The window is a short-lived process on purpose: whatever egui or the clipboard layer copied
 //! while a secret was typed is gone when the window closes.
 //!
@@ -17,9 +22,11 @@
 //! here is async.
 
 mod icon;
+mod overlay;
 mod text;
 mod tray;
 mod usd;
+mod wake;
 mod window;
 
 use std::path::Path;
@@ -54,6 +61,8 @@ pub fn is_app_bundle_executable(exe: &Path) -> bool {
 pub fn run(args: &MenubarArgs) -> Result<(), String> {
     if args.window {
         window::run()
+    } else if args.overlay {
+        overlay::run()
     } else {
         tray::run()
     }

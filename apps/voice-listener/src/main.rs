@@ -14,6 +14,11 @@
 //!
 //! The command is bounded: 3 s to start speaking, 0.8 s of silence to stop, 15 s hard cap.
 //! A cancelled command emits no audio at all.
+//!
+//! **Wake mode** (`--wake-model <dir>`, cargo feature `wake`, ADR 0017): the microphone stays
+//! open and a local Vosk model listens for «Уро». On a match the listener emits one `wake`
+//! event — no audio, no text — and ignores the microphone until `resume`. Nothing heard before
+//! or instead of the wake word leaves this process.
 
 #![allow(clippy::print_stdout)]
 
@@ -45,7 +50,13 @@ struct Args {
     /// Input device name (case-insensitive substring). Default: the system default input.
     #[arg(long)]
     device: Option<String>,
+    /// Wake mode: listen for «Уро» with the Vosk model in this folder (feature `wake`).
+    #[arg(long, value_name = "DIR")]
+    wake_model: Option<std::path::PathBuf>,
 }
+
+#[cfg(feature = "wake")]
+mod wake;
 
 fn main() {
     logging::init();
@@ -91,6 +102,10 @@ fn run(args: &Args) -> Result<u8> {
     let (frames_tx, frames_rx) = mpsc::channel::<Vec<i16>>();
     let source = Source::open(&device, frames_tx)?;
     let sample_rate = source.sample_rate;
+
+    if let Some(model) = &args.wake_model {
+        return run_wake(model, &source, &frames_rx, sample_rate);
+    }
     let frame_len = (u64::from(sample_rate) * FRAME_MS / 1_000).max(1) as usize;
     emit(&json!({
         "event": "armed",
@@ -114,7 +129,7 @@ fn run(args: &Args) -> Result<u8> {
     loop {
         match control_rx.recv() {
             Ok(Control::Quit) | Err(_) => return Ok(0),
-            Ok(Control::Cancel) => continue, // not recording: nothing to cancel
+            Ok(Control::Cancel | Control::Resume) => continue, // not recording: nothing to do
             Ok(Control::Start) => {
                 return record_one(&mut source, &frames_rx, &control_rx, frame_len, sample_rate)
             }
@@ -126,6 +141,37 @@ fn run(args: &Args) -> Result<u8> {
             })),
         }
     }
+}
+
+#[cfg(feature = "wake")]
+fn run_wake(
+    model: &std::path::Path,
+    source: &Source,
+    frames_rx: &Receiver<Vec<i16>>,
+    sample_rate: u32,
+) -> Result<u8> {
+    let (control_tx, control_rx) = mpsc::channel::<Control>();
+    let model = wake::load(model)?;
+    emit(&json!({"event": "armed", "mode": "wake", "sample_rate": sample_rate}));
+    spawn_stdin(control_tx);
+    source.play().map_err(|_| Error::VoiceUnavailable {
+        reason: "cannot start the input stream",
+    })?;
+    wake::listen(&model, frames_rx, &control_rx, sample_rate, &mut |name| {
+        emit(&json!({ "event": name }));
+    })
+}
+
+#[cfg(not(feature = "wake"))]
+fn run_wake(
+    _model: &std::path::Path,
+    _source: &Source,
+    _frames_rx: &Receiver<Vec<i16>>,
+    _sample_rate: u32,
+) -> Result<u8> {
+    Err(Error::VoiceUnavailable {
+        reason: "this voice-listener was built without wake-word support (feature `wake`)",
+    })
 }
 
 /// Records exactly one command and returns the process exit code.
@@ -148,7 +194,7 @@ fn record_one(
                 source.pause();
                 return Ok(0);
             }
-            Ok(Control::Start) | Ok(Control::Ping) | Ok(Control::Unknown) => {}
+            Ok(Control::Start | Control::Ping | Control::Unknown | Control::Resume) => {}
             Err(TryRecvError::Empty) => {}
         }
 

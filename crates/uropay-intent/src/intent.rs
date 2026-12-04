@@ -290,7 +290,7 @@ fn parse_recipient(text: &str) -> Result<RecipientRef> {
 }
 
 /// The same ASCII rules the chain crate applies before hashing: no guessing at Unicode.
-fn validate_ens_name(name: &str) -> Result<()> {
+pub(crate) fn validate_ens_name(name: &str) -> Result<()> {
     if name.len() > 255 {
         return Err(invalid("the ENS name is too long"));
     }

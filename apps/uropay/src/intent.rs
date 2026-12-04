@@ -27,7 +27,7 @@ use uropay_core::UsdCents;
 use uropay_core::{
     plan_transfer, Config, Error, Result, SwapAction, Token, TokenAmount, TransferAction,
 };
-use uropay_intent::{Book, Intent, RecipientRef, MAX_AUDIO_BYTES};
+use uropay_intent::{Book, Intent, RecipientRef, Target, MAX_AUDIO_BYTES};
 use uropay_policy::usd::{eth_cents, usdc_cents};
 use uropay_signer::macos::MacKeychain;
 use uropay_signer::{Item, KeychainStore, StateFile};
@@ -116,26 +116,68 @@ pub(crate) async fn understand(args: &IntentArgs, data_dir: &Path) -> Result<Int
     client.understand(&audio, mime).await
 }
 
+/// A recipient after local resolution.
+pub(crate) struct Resolved {
+    /// The address it resolves to right now (for the plan and the card).
+    pub address: uropay_core::Recipient,
+    /// The ENS name, when the recipient is one: `flow` resolves it again under the lock.
+    pub ens: Option<String>,
+    /// How to name the recipient to the user.
+    pub label: String,
+}
+
+impl Resolved {
+    /// The `(to, ens)` pair `flow::send_transfer*` takes: exactly one of them is set.
+    ///
+    /// An ENS recipient is passed **as the name**, so `flow` re-resolves it after the
+    /// confirmation and refuses a name that moved (stage 5.7).
+    pub fn flow_target(&self) -> (Option<String>, Option<String>) {
+        match &self.ens {
+            Some(name) => (None, Some(name.clone())),
+            None => (Some(self.address.to_string()), None),
+        }
+    }
+}
+
 /// Resolves the recipient locally. A name is never turned into a guessed address.
+///
+/// A contact may point at an address or at an ENS name; an ENS name is resolved on chain.
 pub(crate) async fn resolve_recipient(
     network: &ChainClient,
     book_path: &Path,
     recipient: &RecipientRef,
-) -> Result<(uropay_core::Recipient, String)> {
-    match recipient {
-        RecipientRef::Address(address) => Ok((*address, address.to_string())),
-        RecipientRef::Contact(name) => {
-            let book = Book::load(book_path)?;
-            let address = book.resolve(name)?;
-            Ok((address, format!("contact {name}")))
+) -> Result<Resolved> {
+    let (ens, label) = match recipient {
+        RecipientRef::Address(address) => {
+            return Ok(Resolved {
+                address: *address,
+                ens: None,
+                label: address.to_string(),
+            })
         }
-        RecipientRef::Ens(name) => {
-            let address = uropay_chain::ens::resolve(network, name)
-                .await?
-                .ok_or(Error::EnsNotFound)?;
-            Ok((address, format!("{name} (ENS)")))
-        }
-    }
+        RecipientRef::Contact(name) => match Book::load(book_path)?.lookup(name)? {
+            Target::Address(address) => {
+                return Ok(Resolved {
+                    address,
+                    ens: None,
+                    label: format!("contact {name}"),
+                })
+            }
+            Target::Ens(ens) => {
+                let label = format!("contact {name} ({ens})");
+                (ens, label)
+            }
+        },
+        RecipientRef::Ens(name) => (name.clone(), format!("{name} (ENS)")),
+    };
+    let address = uropay_chain::ens::resolve(network, &ens)
+        .await?
+        .ok_or(Error::EnsNotFound)?;
+    Ok(Resolved {
+        address,
+        ens: Some(ens),
+        label,
+    })
 }
 
 fn balance_of(token: Token, holdings: &Holdings) -> TokenAmount {
@@ -194,7 +236,8 @@ pub async fn run_intent(config: &Config, args: &IntentArgs, intent: Intent) -> R
             crate::portfolio::show_for_voice(config).await?;
         }
         Intent::Transfer(transfer) => {
-            let (to, label) = resolve_recipient(&network, &book_path, &transfer.recipient).await?;
+            let resolved = resolve_recipient(&network, &book_path, &transfer.recipient).await?;
+            let (to, label) = (resolved.address, resolved.label);
             let snapshot = ChainSnapshot {
                 chain: network.chain(),
                 balance: balance_of(transfer.token, &holdings),

@@ -14,6 +14,10 @@
 //!   `uropay voice` — that path reads the Gemini key (Touch ID). The result is shown as text;
 //!   no plan is built, nothing is signed.
 //!
+//! - **contacts**: the local address book (`contacts.json`) — list, add a name with a `0x`
+//!   address or an ENS name, remove, and import from macOS Contacts the people whose note or
+//!   URL holds an address or a `.eth` name (`macos_contacts`, never overwriting).
+//!
 //! It never reads the wallet key, never shows a key, never prints the RPC URL, never signs and
 //! never sends. Secret fields are password fields over `Zeroizing<String>`; after use the buffer is
 //! wiped and egui's per-field state (its undo history holds copies of the text) is dropped.
@@ -27,13 +31,13 @@ use eframe::egui;
 use zeroize::{Zeroize, Zeroizing};
 
 use uropay_core::{config, Config, Error, Locale, UsdCents};
-use uropay_intent::Intent;
+use uropay_intent::{Book, Contact, Intent, Target};
 use uropay_signer::macos::MacKeychain;
 use uropay_signer::{mnemonic, wallet, Item, KeychainStore, StateFile, WalletKey};
 
 use super::text::{labels, Labels};
 use super::usd;
-use crate::voice;
+use crate::{macos_contacts, voice};
 
 /// Longest Gemini key accepted; real keys are about 40 characters.
 const MAX_GEMINI_KEY_LEN: usize = 256;
@@ -81,6 +85,7 @@ enum Job {
     Devices,
     MicTest,
     Recognize,
+    ImportContacts,
 }
 
 impl Job {
@@ -175,6 +180,12 @@ struct SettingsWindow {
     settings_notice: Option<Notice>,
     voice_notice: Option<Notice>,
 
+    contacts: Vec<Contact>,
+    contact_name: String,
+    contact_target: String,
+    confirm_remove: Option<String>,
+    contacts_notice: Option<Notice>,
+
     job: Option<(Job, Receiver<Msg>)>,
     focused: bool,
 }
@@ -231,9 +242,97 @@ impl SettingsWindow {
             wallet_notice: None,
             gemini_notice: None,
             voice_notice: None,
+            contacts: Vec::new(),
+            contact_name: String::new(),
+            contact_target: String::new(),
+            confirm_remove: None,
+            contacts_notice: None,
             job: None,
             focused: false,
         }
+        .with_contacts()
+    }
+
+    fn with_contacts(mut self) -> Self {
+        self.reload_contacts();
+        self
+    }
+
+    fn contacts_path() -> Result<PathBuf, Error> {
+        Ok(config::default_data_dir()?.join("contacts.json"))
+    }
+
+    fn reload_contacts(&mut self) {
+        match Self::contacts_path().and_then(|path| Book::load(&path)) {
+            Ok(book) => self.contacts = book.contacts().to_vec(),
+            Err(error) => {
+                self.contacts.clear();
+                self.contacts_notice = Notice::error(error.localized(self.locale()));
+            }
+        }
+    }
+
+    fn add_contact(&mut self) {
+        let locale = self.locale();
+        let result = Target::parse(&self.contact_target).and_then(|target| {
+            let path = Self::contacts_path()?;
+            let mut book = Book::load(&path)?;
+            book.add_target(&self.contact_name, &target)?;
+            book.save(&path)
+        });
+        match result {
+            Ok(()) => {
+                self.contacts_notice = Notice::ok(format!(
+                    "{}: {}",
+                    self.labels.contact_added,
+                    self.contact_name.trim()
+                ));
+                self.contact_name.clear();
+                self.contact_target.clear();
+            }
+            Err(error) => self.contacts_notice = Notice::error(error.localized(locale)),
+        }
+        self.reload_contacts();
+    }
+
+    fn remove_contact(&mut self, name: &str) {
+        let locale = self.locale();
+        let result = Self::contacts_path().and_then(|path| {
+            let mut book = Book::load(&path)?;
+            book.remove(name)?;
+            book.save(&path)
+        });
+        self.contacts_notice = match result {
+            Ok(()) => Notice::ok(format!("{}: {name}", self.labels.contact_removed)),
+            Err(error) => Notice::error(error.localized(locale)),
+        };
+        self.confirm_remove = None;
+        self.reload_contacts();
+    }
+
+    /// Reads macOS Contacts on a worker thread: the first run waits for the permission prompt.
+    fn import_contacts(&mut self, ctx: &egui::Context) {
+        self.contacts_notice = None;
+        let labels = self.labels;
+        let locale = self.locale();
+        self.start_job(ctx, Job::ImportContacts, move |_| {
+            let result = Self::contacts_path().and_then(|path| macos_contacts::import_into(&path));
+            Msg::Text(
+                result
+                    .map(|report| {
+                        format!(
+                            "{}: {} · {}: {} · {}: {}",
+                            labels.contacts_imported,
+                            report.added,
+                            labels.import_skipped,
+                            report.skipped,
+                            labels.import_ambiguous,
+                            report.ambiguous
+                        )
+                    })
+                    .map_err(|error| error.localized(locale)),
+            )
+        });
     }
 
     fn busy(&self) -> bool {
@@ -308,6 +407,10 @@ impl SettingsWindow {
                         Job::ImportWallet => self.wallet_notice = notice,
                         Job::StoreGemini | Job::DeleteGemini => self.gemini_notice = notice,
                         Job::Devices | Job::MicTest | Job::Recognize => self.voice_notice = notice,
+                        Job::ImportContacts => {
+                            self.contacts_notice = notice;
+                            self.reload_contacts();
+                        }
                     }
                 }
             }
@@ -668,6 +771,71 @@ impl SettingsWindow {
         notice_ui(ui, self.settings_notice.as_ref());
     }
 
+    fn contacts_ui(&mut self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        if self.contacts.is_empty() {
+            ui.weak(l.contacts_empty);
+        } else {
+            let mut remove: Option<String> = None;
+            egui::Grid::new("uropay.contacts")
+                .num_columns(3)
+                .spacing([12.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for contact in &self.contacts {
+                        ui.label(&contact.name);
+                        ui.label(egui::RichText::new(short_target(&contact.address)).monospace())
+                            .on_hover_text(&contact.address);
+                        if self.confirm_remove.as_deref() == Some(contact.name.as_str()) {
+                            ui.horizontal(|ui| {
+                                if ui.button(l.confirm_delete).clicked() {
+                                    remove = Some(contact.name.clone());
+                                }
+                                if ui.button("×").clicked() {
+                                    self.confirm_remove = None;
+                                }
+                            });
+                        } else if ui.button(l.delete).clicked() {
+                            self.confirm_remove = Some(contact.name.clone());
+                        }
+                        ui.end_row();
+                    }
+                });
+            if let Some(name) = remove {
+                self.remove_contact(&name);
+            }
+        }
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.contact_name)
+                    .hint_text(l.contact_name_hint)
+                    .desired_width(130.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.contact_target)
+                    .hint_text(l.contact_target_hint)
+                    .desired_width(230.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            let ready =
+                !self.contact_name.trim().is_empty() && !self.contact_target.trim().is_empty();
+            if ui
+                .add_enabled(ready, egui::Button::new(l.add_contact))
+                .clicked()
+            {
+                self.add_contact();
+            }
+            if ui.button(l.import_contacts).clicked() {
+                self.import_contacts(ui.ctx());
+            }
+        });
+        ui.weak(l.contacts_note);
+        notice_ui(ui, self.contacts_notice.as_ref());
+    }
+
     /// Microphone choice, microphone test and command recognition. Stays interactive while
     /// a recording runs, so it can be cancelled.
     fn voice_ui(&mut self, ui: &mut egui::Ui) {
@@ -758,6 +926,7 @@ impl eframe::App for SettingsWindow {
                 });
                 section(ui, l.voice_section, |ui| self.voice_ui(ui));
                 ui.add_enabled_ui(!busy, |ui| {
+                    section(ui, l.contacts_section, |ui| self.contacts_ui(ui));
                     section(ui, l.settings_section, |ui| self.settings_ui(ui));
                 });
                 let shown_elsewhere = matches!(
@@ -778,6 +947,15 @@ impl eframe::App for SettingsWindow {
         self.wallet_secret.zeroize();
         self.gemini_secret.zeroize();
         self.rpc_input.zeroize();
+    }
+}
+
+/// `0x1234…abcd` for an address; an ENS name as is.
+fn short_target(target: &str) -> String {
+    if target.len() == 42 && target.starts_with("0x") {
+        format!("{}…{}", &target[..6], &target[38..])
+    } else {
+        target.to_owned()
     }
 }
 
@@ -868,7 +1046,7 @@ fn describe_recognition(l: &Labels, locale: Locale, recognition: &voice::Recogni
 }
 
 /// The validated intent as one line.
-fn describe_intent(l: &Labels, intent: &Intent) -> String {
+pub(super) fn describe_intent(l: &Labels, intent: &Intent) -> String {
     let line = match intent {
         Intent::Transfer(transfer) => format!(
             "{}: {} {} → {}",

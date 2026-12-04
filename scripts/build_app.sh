@@ -14,6 +14,7 @@
 #   BUNDLE_ID  bundle identifier            (default com.uropay.app)
 #   IDENTITY   codesign identity (SHA-1)    (default: the one the profile was issued for)
 #   PROFILE    path to .provisionprofile    (default: searched in the usual folders)
+#   NO_WAKE=1  build without the wake word «Уро» (no Vosk download, no libvosk in the bundle)
 #
 # Nothing here reads or prints a key. The script signs; it does not install or launch.
 set -euo pipefail
@@ -94,7 +95,15 @@ fi
 (team $TEAM); sign in to that team in Xcode → Settings → Accounts"
 
 # --- 3. Build -----------------------------------------------------------------------------
-cargo build --release -q -p uropay -p voice-listener
+# The listener links libvosk for the wake word (ADR 0017); fetch_vosk.sh pins it by SHA-256.
+if [[ "${NO_WAKE:-}" == "1" ]]; then
+    VOSK_LIB=""
+    cargo build --release -q -p uropay -p voice-listener
+else
+    VOSK_LIB="$(./scripts/fetch_vosk.sh)"
+    VOSK_LIB_DIR="$VOSK_LIB" cargo build --release -q -p uropay
+    VOSK_LIB_DIR="$VOSK_LIB" cargo build --release -q -p voice-listener --features wake
+fi
 
 # --- 4. Bundle ----------------------------------------------------------------------------
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
@@ -102,6 +111,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/uropay target/release/voice-listener "$APP/Contents/MacOS/"
 cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
+if [[ -n "$VOSK_LIB" ]]; then
+    mkdir -p "$APP/Contents/Frameworks"
+    cp "$VOSK_LIB/libvosk.dylib" "$APP/Contents/Frameworks/"
+fi
 
 cat >"$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -117,8 +130,12 @@ cat >"$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$VERSION</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>LSUIElement</key><true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>UroPay reads names, notes and URLs from Contacts when you press Import, to find wallet addresses and .eth names.</string>
+    <key>NSContactsUsageDescription</key>
+    <string>UroPay reads names, notes and URLs from Contacts when you press Import, to find wallet addresses and .eth names.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>UroPay records one spoken command when you ask it to. Audio is not saved.</string>
+    <string>UroPay listens for “Uro” on this Mac and then records one spoken command. Audio is not saved; only the command after “Uro” is sent for recognition.</string>
 </dict>
 </plist>
 PLIST
@@ -142,7 +159,10 @@ if profile_field "$WORK/profile.plist" "Entitlements:keychain-access-groups" >/d
         "$ENTITLEMENTS"
 fi
 
-# --- 6. Sign: nested binary first, then the bundle -----------------------------------------
+# --- 6. Sign: nested code first, then the bundle -------------------------------------------
+if [[ -f "$APP/Contents/Frameworks/libvosk.dylib" ]]; then
+    codesign --force --timestamp=none --sign "$IDENTITY" "$APP/Contents/Frameworks/libvosk.dylib"
+fi
 codesign --force --timestamp=none --sign "$IDENTITY" "$APP/Contents/MacOS/voice-listener"
 codesign --force --timestamp=none --sign "$IDENTITY" --entitlements "$ENTITLEMENTS" "$APP"
 codesign --verify --deep --strict "$APP"

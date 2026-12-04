@@ -15,6 +15,8 @@ pub enum Control {
     Quit,
     /// Health check.
     Ping,
+    /// Wake mode: listen for the wake word again after a handled call.
+    Resume,
     /// A line UroPay does not understand.
     Unknown,
 }
@@ -27,6 +29,7 @@ pub fn parse_control(line: &str) -> Control {
         "cancel" => Control::Cancel,
         "quit" => Control::Quit,
         "ping" => Control::Ping,
+        "resume" => Control::Resume,
         _ => Control::Unknown,
     }
 }
@@ -51,6 +54,9 @@ pub mod event {
     pub const DONE: &str = "done";
     /// The listener failed; no audio follows.
     pub const ERROR: &str = "error";
+    /// Wake mode: the wake word was heard. No text follows; the listener waits for
+    /// `resume` before it listens for the wake word again.
+    pub const WAKE: &str = "wake";
     /// Device enumeration answer.
     pub const DEVICES: &str = "devices";
 }
@@ -68,6 +74,7 @@ mod tests {
         assert_eq!(parse_control("Cancel"), Control::Cancel);
         assert_eq!(parse_control("quit"), Control::Quit);
         assert_eq!(parse_control("ping"), Control::Ping);
+        assert_eq!(parse_control("Resume"), Control::Resume);
     }
 
     #[test]
@@ -83,5 +90,6 @@ mod tests {
         assert_eq!(event::RECORDING, "recording");
         assert_eq!(event::DONE, "done");
         assert_eq!(event::ERROR, "error");
+        assert_eq!(event::WAKE, "wake");
     }
 }

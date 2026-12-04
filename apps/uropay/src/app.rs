@@ -93,8 +93,10 @@ pub async fn run(config: &Config, args: &AppArgs) -> Result<()> {
     let outcome = match intent {
         Intent::Balance => unreachable!("handled above"),
         Intent::Transfer(transfer) => {
-            let (to, label) =
+            let resolved =
                 intent::resolve_recipient(&network, &book_path, &transfer.recipient).await?;
+            let label = &resolved.label;
+            let (to, ens) = resolved.flow_target();
             say(
                 config,
                 &format!("Understood: send {} to {label}.", transfer.amount),
@@ -102,8 +104,8 @@ pub async fn run(config: &Config, args: &AppArgs) -> Result<()> {
             );
             flow::send_transfer(
                 config,
-                Some(&to.to_string()),
-                None,
+                to.as_deref(),
+                ens.as_deref(),
                 &transfer.amount.to_decimal_string(),
                 transfer.token.symbol(),
             )

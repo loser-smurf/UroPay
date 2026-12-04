@@ -74,6 +74,42 @@ pub fn print_view(config: &Config, view: &View) {
     );
 }
 
+/// Balances as lines for the voice overlay: the cached snapshot, or one fresh read when
+/// there is none yet (then cached). Nothing is printed.
+///
+/// # Errors
+///
+/// State-file, cache and RPC errors.
+pub async fn balance_lines(config: &Config) -> Result<Vec<String>> {
+    let store = CacheStore::at(config::default_data_dir()?.join(CACHE_FILE));
+    let mut current = view(&store, uropay_portfolio::now_unix())?;
+    if current.snapshot.is_none() {
+        let address = StateFile::default_path()?.address()?;
+        let snapshot = uropay_portfolio::fetch(config, address).await?;
+        store.save(snapshot)?;
+        current = View {
+            snapshot: Some(snapshot),
+            age_secs: Some(0),
+        };
+    }
+    let Some(snapshot) = current.snapshot else {
+        return Ok(Vec::new());
+    };
+    let mut age = age_text(config, current.age_secs.unwrap_or(u64::MAX));
+    if current.is_stale(STALE_AFTER) {
+        age.push_str(if config.locale == Locale::Ru {
+            " (устарело)"
+        } else {
+            " (stale)"
+        });
+    }
+    Ok(vec![
+        format!("ETH: {}", snapshot.eth_amount()),
+        format!("USDC: {}", snapshot.usdc_amount()),
+        age,
+    ])
+}
+
 /// Refreshes the cache and prints the new snapshot, keeping the old one on failure.
 ///
 /// # Errors
