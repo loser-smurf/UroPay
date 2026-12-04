@@ -5,7 +5,7 @@
 //!
 //! 1. spawn the listener, wait for `armed`;
 //! 2. send `start` — the only activation, explicit and user-initiated;
-//! 3. collect framed events and audio; the listener enforces 3 s / 0.8 s / 15 s;
+//! 3. collect framed events and audio; the listener enforces 3 s / 1.2 s / 15 s;
 //! 4. `no_speech` and `cancelled` become errors and nothing is sent;
 //! 5. otherwise the WAV is built in memory, sent to Gemini, validated by
 //!    `uropay_intent::Intent::from_model_json` and planned by the usual planner.
@@ -385,7 +385,13 @@ pub async fn understand(
     model: &str,
     contacts: Option<&str>,
 ) -> Result<uropay_intent::Intent> {
-    let wav = Zeroizing::new(wav_16k_mono(&recording.samples, recording.sample_rate));
+    let wav = Zeroizing::new(wav_16k_mono(
+        &uropay_voice::condition(&uropay_voice::to_send_rate(
+            &recording.samples,
+            recording.sample_rate,
+        )),
+        uropay_voice::SEND_RATE,
+    ));
     let key = crate::gemini_key::load()?;
     let client = uropay_intent::Client::new(key, model)?;
     let names = intent::contact_names(contacts);
@@ -507,16 +513,22 @@ pub async fn recognize(
     let recording = recording?;
 
     on_event(UNDERSTANDING);
-    let wav = Zeroizing::new(wav_16k_mono(&recording.samples, recording.sample_rate));
+    let wav = Zeroizing::new(wav_16k_mono(
+        &uropay_voice::condition(&uropay_voice::to_send_rate(
+            &recording.samples,
+            recording.sample_rate,
+        )),
+        uropay_voice::SEND_RATE,
+    ));
     let key = crate::gemini_key::load()?;
     let names = intent::contact_names(None);
     let client = uropay_intent::Client::new(key, &model_for(config, &args.model))?;
     let (transcript, understood) = tokio::join!(
-        client.transcribe(&wav, "audio/wav"),
+        client.transcribe_with_contacts(&wav, "audio/wav", &names),
         client.understand_detailed(&wav, "audio/wav", &names)
     );
     let (intent, json) = match understood {
-        Ok(understood) => (Ok(understood.intent), Some(understood.json)),
+        Ok(understood) => (understood.intent, Some(understood.json)),
         Err(error) => (Err(error), None),
     };
     Ok(Recognition {

@@ -157,8 +157,8 @@ fn print_settings(config: &Config) {
         match (config.rpc_url.is_some(), ru) {
             (true, true) => "настроен",
             (true, false) => "configured",
-            (false, true) => "не настроен",
-            (false, false) => "not configured",
+            (false, true) => "по умолчанию (PublicNode, публичный узел Sepolia)",
+            (false, false) => "default (PublicNode, public Sepolia node)",
         }
     );
     println!(

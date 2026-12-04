@@ -200,8 +200,9 @@ impl ChainClient {
     /// [`Error::Overflow`] if the computed ceiling does not fit in 256 bits, plus the
     /// transport errors of [`ChainClient::connect`].
     pub async fn fees(&self) -> Result<Fees> {
-        let base_fee_per_gas = self.base_fee_per_gas().await?;
-        let max_priority_fee_per_gas = self.max_priority_fee_per_gas().await?;
+        // Independent reads: sent together, one round trip instead of two.
+        let (base_fee_per_gas, max_priority_fee_per_gas) =
+            tokio::try_join!(self.base_fee_per_gas(), self.max_priority_fee_per_gas())?;
 
         let max_fee_per_gas = base_fee_per_gas
             .checked_mul(U256::from(2))
@@ -334,9 +335,13 @@ impl ChainClient {
     ///
     /// Transport and protocol errors; see [`ChainClient::connect`].
     pub async fn holdings(&self, owner: Address) -> Result<Holdings> {
-        let eth = self.eth_balance(owner).await?;
-        let usdc = self.usdc_balance(owner).await?;
-        let nonce = self.nonce(owner).await?;
+        // Independent reads: sent together, one round trip instead of three. They were never
+        // one atomic snapshot; every value is re-read after the confirmation anyway.
+        let (eth, usdc, nonce) = tokio::try_join!(
+            self.eth_balance(owner),
+            self.usdc_balance(owner),
+            self.nonce(owner)
+        )?;
         Ok(Holdings { eth, usdc, nonce })
     }
 

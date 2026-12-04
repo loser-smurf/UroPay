@@ -5,7 +5,7 @@
 //! | Limit | Value | What happens |
 //! |---|---|---|
 //! | start timeout | [`START_TIMEOUT_MS`] (3 s) | no speech → [`Step::NoSpeech`], no audio |
-//! | trailing silence | [`SILENCE_AFTER_SPEECH_MS`] (0.8 s) | [`Step::Silence`], audio kept |
+//! | trailing silence | [`SILENCE_AFTER_SPEECH_MS`] (1.2 s) | [`Step::Silence`], audio kept |
 //! | total duration | [`MAX_DURATION_MS`] (15 s) | [`Step::MaxDuration`], audio truncated |
 //!
 //! Speech versus silence is an integer threshold on the RMS of each frame: no float in the
@@ -15,7 +15,9 @@
 /// Wait for the first speech frame, in milliseconds.
 pub const START_TIMEOUT_MS: u64 = 3_000;
 /// Silence after speech that ends the command, in milliseconds.
-pub const SILENCE_AFTER_SPEECH_MS: u64 = 800;
+/// 1.2 s: a short pause between words ("переведи… Виталику") does not end the command, and
+/// the last word is not clipped.
+pub const SILENCE_AFTER_SPEECH_MS: u64 = 1_200;
 /// Hard cap on one command, in milliseconds.
 pub const MAX_DURATION_MS: u64 = 15_000;
 /// Analysis frame, in milliseconds.
@@ -28,7 +30,7 @@ pub const MAX_RECORDING_BYTES: usize = 4 * 1024 * 1024;
 /// Why the command ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoneReason {
-    /// `0.8 s` of silence after speech.
+    /// `1.2 s` of silence after speech.
     Silence,
     /// The duration limit was reached; the audio is truncated, not discarded.
     MaxDuration,
@@ -267,7 +269,9 @@ mod tests {
             assert_eq!(recorder.push(&QUIET), Step::Listening);
         }
         assert_eq!(recorder.push(&QUIET), Step::NoSpeech);
-        assert!(recorder.samples().is_empty());
+        // The audio before speech is kept while waiting (no first syllable is lost), but a
+        // command that never started is never sent: the listener drops it on `NoSpeech`.
+        assert_eq!(recorder.done(), Some(Step::NoSpeech));
         assert!(!recorder.speech_started());
     }
 
@@ -277,8 +281,8 @@ mod tests {
         assert_eq!(recorder.push(&QUIET), Step::Listening);
         assert_eq!(recorder.push(&LOUD), Step::SpeechStarted);
 
-        // 0.8 s of silence after speech, frame by frame.
-        let quiet_frames = SILENCE_AFTER_SPEECH_MS / super::FRAME_MS;
+        // The trailing silence after speech, frame by frame (rounded up to whole frames).
+        let quiet_frames = SILENCE_AFTER_SPEECH_MS.div_ceil(super::FRAME_MS);
         for _ in 0..quiet_frames - 1 {
             assert_eq!(recorder.push(&QUIET), Step::Speaking);
         }
@@ -292,7 +296,7 @@ mod tests {
         let mut recorder = recorder();
         recorder.push(&LOUD);
 
-        let quiet_frames = SILENCE_AFTER_SPEECH_MS / super::FRAME_MS;
+        let quiet_frames = SILENCE_AFTER_SPEECH_MS.div_ceil(super::FRAME_MS);
         for _ in 0..quiet_frames - 1 {
             recorder.push(&QUIET);
         }

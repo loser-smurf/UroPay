@@ -203,7 +203,8 @@ mod tests {
         assert_eq!(u32::from_le_bytes([wav[4], wav[5], wav[6], wav[7]]), 42);
         assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 6);
         assert_eq!(&wav[44..46], &1i16.to_le_bytes());
-        assert_eq!(&wav[48..50], &(-1i16).to_le_bytes());
+        assert_eq!(&wav[46..48], &(-1i16).to_le_bytes());
+        assert_eq!(&wav[48..50], &256i16.to_le_bytes());
     }
 
     #[test]

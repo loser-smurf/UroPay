@@ -622,7 +622,13 @@ impl SettingsWindow {
                     .config
                     .as_ref()
                     .is_some_and(|config| config.rpc_url.is_some());
-                presence(ui, rpc, l.configured, l.not_configured);
+                // Without the user's endpoint the public default is used: still a working RPC.
+                presence(
+                    ui,
+                    true,
+                    if rpc { l.configured } else { l.rpc_default },
+                    l.not_configured,
+                );
                 ui.end_row();
             });
         ui.add_space(4.0);

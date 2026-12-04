@@ -17,7 +17,8 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 zeroize.workspace = true
+# A short pause before retrying an overloaded model.
+tokio.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 tempfile.workspace = true

@@ -385,6 +385,10 @@ pub enum Error {
     #[error("Gemini rate limit exceeded; try again later")]
     GeminiRateLimited,
 
+    /// Gemini is overloaded (HTTP 500/502/503/504) even after the automatic retries.
+    #[error("Gemini is overloaded right now; try again in a minute")]
+    GeminiOverloaded,
+
     /// Gemini answered without content: a safety block or another finish reason.
     #[error("Gemini declined to answer: {reason}")]
     GeminiBlocked {
@@ -737,6 +741,10 @@ impl Error {
             Self::GeminiRateLimited => {
                 "превышен лимит запросов Gemini; попробуйте позже".to_owned()
             }
+            Self::GeminiOverloaded => {
+                "Gemini сейчас перегружен (повторил запрос, не помогло); попробуйте через минуту"
+                    .to_owned()
+            }
             Self::GeminiBlocked { reason } => format!("Gemini отказался отвечать: {reason}"),
             Self::VoiceNoSpeech => "речь не началась вовремя; запись не сделана".to_owned(),
             Self::VoiceCancelled => "запись отменена; ничего не отправлено".to_owned(),
@@ -901,6 +909,7 @@ impl Error {
             | Self::GeminiRejected { .. }
             | Self::GeminiMalformed { .. }
             | Self::GeminiRateLimited
+            | Self::GeminiOverloaded
             | Self::GeminiBlocked { .. } => ErrorKind::Network,
 
             Self::RpcNotConfigured

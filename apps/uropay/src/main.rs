@@ -37,7 +37,7 @@ use clap::Parser;
 use uropay_chain::ChainClient;
 use uropay_core::config;
 use uropay_core::plan::{plan_transfer, ChainSnapshot};
-use uropay_core::{Config, Error, Recipient, Result, Token, TokenAmount, TransferAction};
+use uropay_core::{Config, Recipient, Result, Token, TokenAmount, TransferAction};
 use uropay_signer::StateFile;
 use uropay_uniswap::{min_amount_out, quote_exact_input_single, FEE_TIER};
 
@@ -143,9 +143,10 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// The endpoint, or a configuration error that says exactly what is missing.
+/// The user's endpoint, or the default public Sepolia node.
+#[allow(clippy::unnecessary_wraps)] // kept fallible: callers treat the endpoint as configuration
 fn rpc_url(config: &Config) -> Result<&str> {
-    config.rpc_url.as_deref().ok_or(Error::RpcNotConfigured)
+    Ok(config.rpc_endpoint())
 }
 
 /// Connects and re-reads the chain ID, then prints the EIP-1559 fee parameters.

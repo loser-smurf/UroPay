@@ -183,8 +183,9 @@ pub fn is_confirmation(answer: &str) -> bool {
     answer.trim().eq_ignore_ascii_case(CONFIRM_WORD)
 }
 
+#[allow(clippy::unnecessary_wraps)] // kept fallible: callers treat the endpoint as configuration
 fn rpc_url(config: &Config) -> Result<&str> {
-    config.rpc_url.as_deref().ok_or(Error::RpcNotConfigured)
+    Ok(config.rpc_endpoint())
 }
 
 /// Value of the spend in whole cents, from the same pool that would execute it.
@@ -353,8 +354,7 @@ pub async fn send_transfer_confirmed_by(
         }
     };
 
-    let holdings = network.holdings(sender).await?;
-    let fees = network.fees().await?;
+    let (holdings, fees) = tokio::try_join!(network.holdings(sender), network.fees())?;
     let now = now_unix();
 
     let snapshot = ChainSnapshot {
@@ -582,8 +582,7 @@ pub async fn send_swap_confirmed_by(
         deadline_unix: now + SWAP_LIFETIME_SECS,
     };
 
-    let holdings = network.holdings(sender).await?;
-    let fees = network.fees().await?;
+    let (holdings, fees) = tokio::try_join!(network.holdings(sender), network.fees())?;
     let gas = swap_gas_limit(&network, sender, sender, &action, &quote).await?;
 
     let snapshot = SwapSnapshot {

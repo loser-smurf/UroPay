@@ -112,10 +112,15 @@ impl Intent {
 
         let value: Value =
             serde_json::from_str(trimmed).map_err(|_| invalid("the answer is not JSON"))?;
-        let map = match value {
+        let mut map = match value {
             Value::Object(map) => map,
             _ => return Err(invalid("the answer is not a JSON object")),
         };
+        // In JSON mode the model often fills the fields of the other actions with `null` or
+        // `""` (one schema covers all actions). An empty value carries no instruction, so it
+        // counts as absent; any field with content that the action does not take is still
+        // an unknown field, and that still rejects the whole answer.
+        map.retain(|_, value| !is_placeholder(value));
 
         let action = match map.get("action") {
             Some(Value::String(action)) => action.as_str(),
@@ -198,10 +203,25 @@ fn parse_swap(map: &Map<String, Value>) -> Result<Intent> {
     }))
 }
 
+/// `null` or a string of only whitespace: a field the model left unfilled.
+fn is_placeholder(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
 /// Every key must be allowed and every required key must be present.
 fn expect_keys(map: &Map<String, Value>, allowed: &[&str], required: &[&str]) -> Result<()> {
     for key in map.keys() {
-        if !allowed.contains(&key.as_str()) {
+        // A field of another action left at zero or `false` carries no instruction either.
+        let unset = matches!(map.get(key), Some(Value::Bool(false)))
+            || map
+                .get(key)
+                .and_then(Value::as_u64)
+                .is_some_and(|number| number == 0);
+        if !allowed.contains(&key.as_str()) && !unset {
             return Err(invalid("the answer has an unknown field"));
         }
     }
@@ -380,6 +400,35 @@ mod tests {
             }
             Intent::Transfer(_) | Intent::Balance => panic!("wrong action"),
         }
+    }
+
+    #[test]
+    fn unfilled_fields_of_other_actions_are_ignored_filled_ones_still_reject() {
+        let balance = r#"{"action":"balance","recipient":"","token":null,"amount":"  "}"#;
+        assert_eq!(Intent::from_model_json(balance).unwrap(), Intent::Balance);
+
+        let transfer = r#"{"action":"transfer","recipient":"Мария","token":"USDC","amount":"1","token_in":null,"token_out":"","amount_in":""}"#;
+        assert!(matches!(
+            Intent::from_model_json(transfer).unwrap(),
+            Intent::Transfer(_)
+        ));
+
+        let zero = r#"{"action":"transfer","recipient":"Мария","token":"USDC","amount":"1","slippage_bps":0}"#;
+        assert!(matches!(
+            Intent::from_model_json(zero).unwrap(),
+            Intent::Transfer(_)
+        ));
+
+        // A required field left empty is still missing, not an empty recipient.
+        let empty = r#"{"action":"transfer","recipient":"","token":"USDC","amount":"1"}"#;
+        assert!(Intent::from_model_json(empty).is_err());
+
+        // A second operation with content is still an unknown field.
+        let hidden = r#"{"action":"transfer","recipient":"Мария","token":"USDC","amount":"1","token_in":"ETH"}"#;
+        assert_eq!(
+            Intent::from_model_json(hidden).unwrap_err().kind(),
+            ErrorKind::Security
+        );
     }
 
     #[test]

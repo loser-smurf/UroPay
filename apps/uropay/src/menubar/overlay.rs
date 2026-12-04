@@ -3,7 +3,7 @@
 //! One call, one short-lived process:
 //!
 //! 1. record one command through the usual listener path (`voice::recognize`: 3 s to start,
-//!    0.8 s of silence, 15 s cap) — a capsule at the top of the screen;
+//!    1.2 s of silence, 15 s cap) — a capsule at the top of the screen;
 //! 2. a transfer or a swap goes through the **same** `flow::send_*` door as `uropay app`
 //!    (ADR 0011); only the confirmation differs: the card is shown here and the user clicks
 //!    "Confirm" — there is no default, the 60 s decision timeout answers **no**, and closing
@@ -117,12 +117,18 @@ enum Msg {
 
 /// How the call ended.
 enum Done {
-    Confirmed { hash: String, block: u64 },
-    Pending { hash: String },
+    Confirmed {
+        hash: String,
+        block: u64,
+    },
+    Pending {
+        hash: String,
+    },
     Balance(Vec<String>),
     Cancelled,
     NoSpeech,
-    NeedsKey(String),
+    /// Something must be set in Settings first: title and detail.
+    NeedsSetup(&'static str, String),
     Failed(String),
 }
 
@@ -159,7 +165,7 @@ enum Stage {
     Ready,
     Sending,
     Missed,
-    NeedsKey(String),
+    NeedsSetup(&'static str, String),
     Failed(String),
     Balance(Vec<String>),
     Done { hash: String, block: Option<u64> },
@@ -262,7 +268,7 @@ impl Overlay {
                         Done::Balance(lines) => Stage::Balance(lines),
                         Done::Cancelled => Stage::Cancelled,
                         Done::NoSpeech => Stage::Missed,
-                        Done::NeedsKey(detail) => Stage::NeedsKey(detail),
+                        Done::NeedsSetup(title, detail) => Stage::NeedsSetup(title, detail),
                         Done::Failed(detail) => Stage::Failed(detail),
                     };
                     self.go(stage);
@@ -306,7 +312,7 @@ impl Overlay {
             Stage::Listening | Stage::Working | Stage::Missed => PILL_SIZE,
             Stage::Ready | Stage::Sending => CARD_SIZE,
             Stage::Done { .. } => DONE_SIZE,
-            Stage::NeedsKey(_) | Stage::Failed(_) | Stage::Balance(_) | Stage::Cancelled => {
+            Stage::NeedsSetup(..) | Stage::Failed(_) | Stage::Balance(_) | Stage::Cancelled => {
                 INFO_SIZE
             }
         }
@@ -318,7 +324,7 @@ impl Overlay {
         let close = match self.stage {
             Stage::Missed => elapsed >= SHOW_MISSED,
             Stage::Cancelled => elapsed >= SHOW_CANCELLED,
-            Stage::Failed(_) | Stage::NeedsKey(_) => elapsed >= SHOW_FAILED,
+            Stage::Failed(_) | Stage::NeedsSetup(..) => elapsed >= SHOW_FAILED,
             Stage::Balance(_) => elapsed >= SHOW_BALANCE,
             Stage::Done { .. } => elapsed >= SHOW_DONE,
             _ => false,
@@ -431,12 +437,12 @@ impl Overlay {
         let ctx = ui.ctx().clone();
         match &self.stage {
             Stage::Listening | Stage::Working | Stage::Missed => {}
-            Stage::NeedsKey(detail) => {
-                let detail = detail.clone();
+            Stage::NeedsSetup(title, detail) => {
+                let (title, detail) = (*title, detail.clone());
                 ui.add_space(14.0);
                 badge(ui, 24.0, |pt, c| theme::alert_badge(pt, c, 24.0, p.orange));
                 ui.add_space(8.0);
-                theme::centered(ui, l.ov_needs_setup, theme::semibold(18.0), p.text);
+                theme::centered(ui, title, theme::semibold(18.0), p.text);
                 ui.add_space(2.0);
                 theme::centered(ui, detail, theme::regular(13.5), p.secondary);
                 let (close, open) = theme::button_pair(ui, p, l.ov_close, l.ov_open_settings);
@@ -799,6 +805,7 @@ async fn call(
     repaint: &egui::Context,
     confirm: &PanelConfirm,
 ) -> Done {
+    let l = labels(config.locale == Locale::Ru);
     let progress = |name: &str| {
         let _ = to_panel.send(Msg::Progress(name.to_owned()));
         repaint.request_repaint();
@@ -808,8 +815,9 @@ async fn call(
         Err(Error::AuthCancelled | Error::VoiceCancelled) => Done::Cancelled,
         Err(Error::VoiceNoSpeech) => Done::NoSpeech,
         Err(error @ (Error::GeminiNotConfigured | Error::GeminiKeyInvalid)) => {
-            Done::NeedsKey(error.localized(config.locale))
+            Done::NeedsSetup(l.ov_needs_setup, error.localized(config.locale))
         }
+        Err(Error::RpcNotConfigured) => Done::NeedsSetup(l.ov_needs_rpc, l.ov_rpc_hint.to_owned()),
         Err(error) => Done::Failed(error.localized(config.locale)),
     }
 }

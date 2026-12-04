@@ -86,7 +86,7 @@ pub struct Config {
     pub slippage_bps: u16,
     /// Spending limits.
     pub limits: Limits,
-    /// RPC endpoint. `None` until the user configures one.
+    /// The user's RPC endpoint. `None` means [`DEFAULT_RPC_URL`].
     pub rpc_url: Option<String>,
     /// Preferred microphone name (case-insensitive substring). `None` means the default.
     pub voice_device: Option<String>,
@@ -266,6 +266,19 @@ pub fn validate_model_name(name: &str) -> Result<()> {
         Err(Error::SettingInvalid {
             reason: "the Gemini model name must be letters, digits, '-' and '.', up to 64",
         })
+    }
+}
+
+/// Sepolia endpoint used when the user has not set one: PublicNode's free public node, no
+/// account and no key. `ChainClient::connect` still checks that it answers chain ID
+/// `11155111`, so a default can never move UroPay to another network.
+pub const DEFAULT_RPC_URL: &str = "https://ethereum-sepolia-rpc.publicnode.com";
+
+impl Config {
+    /// The endpoint to use: the user's, or [`DEFAULT_RPC_URL`].
+    #[must_use]
+    pub fn rpc_endpoint(&self) -> &str {
+        self.rpc_url.as_deref().unwrap_or(DEFAULT_RPC_URL)
     }
 }
 
@@ -688,6 +701,16 @@ mod tests {
             inverted.validate(),
             Err(Error::LimitsInverted { .. })
         ));
+    }
+
+    #[test]
+    fn the_default_endpoint_is_valid_and_a_user_endpoint_wins() {
+        super::validate_rpc_url(super::DEFAULT_RPC_URL).unwrap();
+        let mut config = Config::default();
+        assert!(config.rpc_url.is_none());
+        assert_eq!(config.rpc_endpoint(), super::DEFAULT_RPC_URL);
+        config.rpc_url = Some("https://rpc.example.org/sepolia".to_owned());
+        assert_eq!(config.rpc_endpoint(), "https://rpc.example.org/sepolia");
     }
 
     #[test]

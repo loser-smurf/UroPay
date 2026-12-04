@@ -202,9 +202,12 @@ impl WalletKey {
         payload.extend_from_slice(&rlp_uint(tx.value));
         payload.extend_from_slice(&rlp_bytes(&tx.data));
         payload.extend_from_slice(&rlp_list(Vec::new()));
-        payload.extend_from_slice(&rlp_bytes(&[y_parity]));
-        payload.extend_from_slice(&rlp_bytes(&signature.r().to_bytes()));
-        payload.extend_from_slice(&rlp_bytes(&signature.s().to_bytes()));
+        // y_parity, r and s are integers in RLP: minimal big-endian, zero is the empty string.
+        // As byte strings, y_parity = 0 became `0x00` and an r/s with a leading zero byte kept
+        // it — non-canonical, and nodes refuse to decode the transaction.
+        payload.extend_from_slice(&rlp_uint(U256::from(y_parity)));
+        payload.extend_from_slice(&rlp_uint(U256::from_be_slice(&signature.r().to_bytes())));
+        payload.extend_from_slice(&rlp_uint(U256::from_be_slice(&signature.s().to_bytes())));
 
         let mut raw = Vec::with_capacity(1 + payload.len() + 9);
         raw.push(EIP1559_TYPE);
@@ -365,14 +368,15 @@ mod tests {
         let signed = key().sign_eip1559(&tx).expect("sign");
 
         let fields = decode_signed(signed.raw());
-        let y_parity = fields[9][0];
+        // Integers: zero is the empty string, no leading zero bytes.
+        let y_parity = fields[9].first().copied().unwrap_or(0);
         let r = U256::from_be_slice(&fields[10]);
         let s = U256::from_be_slice(&fields[11]);
 
         let recovery_id = RecoveryId::from_byte(y_parity).expect("recovery id");
         let mut signature_bytes = [0u8; 64];
-        signature_bytes[..32].copy_from_slice(&fields[10]);
-        signature_bytes[32..].copy_from_slice(&fields[11]);
+        signature_bytes[..32].copy_from_slice(&r.to_be_bytes::<32>());
+        signature_bytes[32..].copy_from_slice(&s.to_be_bytes::<32>());
         let signature = k256::ecdsa::Signature::from_slice(&signature_bytes).expect("signature");
 
         let recovered = VerifyingKey::recover_from_prehash(
@@ -385,6 +389,37 @@ mod tests {
 
         assert_eq!(address, key().address().expect("address"));
         assert!(!r.is_zero() && !s.is_zero());
+    }
+
+    #[test]
+    fn y_parity_r_and_s_are_canonical_rlp_integers() {
+        // Nodes refuse a non-canonical integer ("failed to decode signed transaction"):
+        // y_parity = 0 must be the empty string, r and s must not start with a zero byte.
+        let mut parities = [false; 2];
+        for nonce in 0..64 {
+            let tx = UnsignedTx::new(
+                11_155_111,
+                nonce,
+                U256::from(TIP),
+                U256::from(MAX_FEE_PER_GAS),
+                21_000,
+                recipient(),
+                U256::from(1u8),
+                Vec::new(),
+            );
+            let signed = key().sign_eip1559(&tx).expect("sign");
+            let fields = decode_signed(signed.raw());
+            assert_eq!(fields.len(), 12);
+            for field in &fields[9..12] {
+                assert_ne!(field.first(), Some(&0), "leading zero at nonce {nonce}");
+            }
+            match fields[9].as_slice() {
+                [] => parities[0] = true,
+                [1] => parities[1] = true,
+                other => panic!("y_parity {other:?}"),
+            }
+        }
+        assert_eq!(parities, [true, true], "both parities were exercised");
     }
 
     #[test]

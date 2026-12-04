@@ -12,7 +12,7 @@
 //!   `devices`) and `i16` audio chunks. No text on stdout, ever;
 //! - **stderr, logs**: `RUST_LOG`, default `info`. Audio and transcripts never reach a log.
 //!
-//! The command is bounded: 3 s to start speaking, 0.8 s of silence to stop, 15 s hard cap.
+//! The command is bounded: 3 s to start speaking, 1.2 s of silence to stop, 15 s hard cap.
 //! A cancelled command emits no audio at all.
 //!
 //! **Wake mode** (`--wake-model <dir>`, cargo feature `wake`, ADR 0017): the microphone stays
@@ -23,13 +23,15 @@
 #![allow(clippy::print_stdout)]
 
 use std::io::BufRead;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::Arc;
 
 use clap::Parser;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use serde_json::{json, Value};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use uropay_core::{Error, Result};
 use uropay_voice::frame::{write_frame, Frame};
@@ -92,14 +94,26 @@ fn run(args: &Args) -> Result<u8> {
     }
 
     let device = match &args.device {
-        Some(wanted) => find_device(&host, wanted)?,
+        Some(wanted) => match find_device(&host, wanted) {
+            Ok(device) => device,
+            // E.g. AirPods disconnected: keep listening on the system default instead of
+            // leaving the user without a microphone.
+            Err(_) => {
+                warn!("the chosen microphone is not connected; using the system default");
+                host.default_input_device()
+                    .ok_or(Error::VoiceDeviceNotFound)?
+            }
+        },
         None => host
             .default_input_device()
             .ok_or(Error::VoiceDeviceNotFound)?,
     };
-    info!(device = %device.name().unwrap_or_default(), "input device selected");
+    let device_name = device.name().unwrap_or_default();
+    info!(device = %device_name, "input device selected");
 
-    let (frames_tx, frames_rx) = mpsc::channel::<Vec<i16>>();
+    // Bounded: the audio callback never blocks and memory never grows if a consumer falls
+    // behind; a dropped chunk is counted and reported instead.
+    let (frames_tx, frames_rx) = mpsc::sync_channel::<Vec<i16>>(CHANNEL_CAPACITY);
     let source = Source::open(&device, frames_tx)?;
     let sample_rate = source.sample_rate;
 
@@ -109,6 +123,7 @@ fn run(args: &Args) -> Result<u8> {
     let frame_len = (u64::from(sample_rate) * FRAME_MS / 1_000).max(1) as usize;
     emit(&json!({
         "event": "armed",
+        "device": device_name,
         "sample_rate": sample_rate,
         "frame_ms": FRAME_MS,
         "limits": {
@@ -246,6 +261,15 @@ fn record_one(
             };
             let data = recorder.samples();
             let wav = uropay_voice::wav_16k_mono(data, sample_rate);
+            let level = level_dbfs(data);
+            let dropped = source.dropped.load(Ordering::Relaxed);
+            // A number about loudness, never the audio: helps tell a quiet microphone from
+            // a recognition problem.
+            info!(
+                level_dbfs = level,
+                dropped_chunks = dropped,
+                "command recorded"
+            );
             write_audio(data)?;
             emit(&json!({
                 "event": "done",
@@ -254,6 +278,8 @@ fn record_one(
                 "duration_ms": recorder.elapsed_ms(),
                 "sample_rate": sample_rate,
                 "wav_bytes": wav.len(),
+                "level_dbfs": level,
+                "dropped_chunks": dropped,
             }));
             Ok(0)
         }
@@ -318,10 +344,23 @@ fn find_device(host: &cpal::Host, wanted: &str) -> Result<cpal::Device> {
 struct Source {
     _stream: cpal::Stream,
     sample_rate: u32,
+    /// Chunks the callback dropped because the queue was full.
+    dropped: Arc<AtomicU64>,
+}
+
+/// Queue of audio chunks between the callback and the recorder: a few seconds at the usual
+/// callback sizes.
+const CHANNEL_CAPACITY: usize = 256;
+
+/// Hands one chunk to the recorder from the audio callback. Never blocks.
+fn hand_off(sender: &SyncSender<Vec<i16>>, dropped: &AtomicU64, chunk: Vec<i16>) {
+    if sender.try_send(chunk).is_err() {
+        dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Source {
-    fn open(device: &cpal::Device, sender: Sender<Vec<i16>>) -> Result<Self> {
+    fn open(device: &cpal::Device, sender: SyncSender<Vec<i16>>) -> Result<Self> {
         let supported = device
             .default_input_config()
             .map_err(|_| Error::VoiceUnavailable {
@@ -330,29 +369,31 @@ impl Source {
         let sample_rate = supported.sample_rate().0;
         let channels = usize::from(supported.channels());
         let config: StreamConfig = supported.clone().into();
+        let dropped = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&dropped);
 
         let stream = match supported.sample_format() {
             SampleFormat::F32 => device.build_input_stream(
                 &config,
-                move |data: &[f32], _| {
-                    let _ = sender.send(downmix_f32(data, channels));
-                },
+                move |data: &[f32], _| hand_off(&sender, &counter, downmix_f32(data, channels)),
                 stream_error,
                 None,
             ),
             SampleFormat::I16 => device.build_input_stream(
                 &config,
-                move |data: &[i16], _| {
-                    let _ = sender.send(downmix_i16(data, channels));
-                },
+                move |data: &[i16], _| hand_off(&sender, &counter, downmix_i16(data, channels)),
                 stream_error,
                 None,
             ),
             SampleFormat::U16 => device.build_input_stream(
                 &config,
-                move |data: &[u16], _| {
-                    let _ = sender.send(downmix_u16(data, channels));
-                },
+                move |data: &[u16], _| hand_off(&sender, &counter, downmix_u16(data, channels)),
+                stream_error,
+                None,
+            ),
+            SampleFormat::I32 => device.build_input_stream(
+                &config,
+                move |data: &[i32], _| hand_off(&sender, &counter, downmix_i32(data, channels)),
                 stream_error,
                 None,
             ),
@@ -369,6 +410,7 @@ impl Source {
         Ok(Self {
             _stream: stream,
             sample_rate,
+            dropped,
         })
     }
 
@@ -407,6 +449,32 @@ fn downmix_i16(data: &[i16], channels: usize) -> Vec<i16> {
         .collect()
 }
 
+fn downmix_i32(data: &[i32], channels: usize) -> Vec<i16> {
+    data.chunks(channels.max(1))
+        .map(|frame| {
+            let sum: i64 = frame.iter().map(|sample| i64::from(*sample >> 16)).sum();
+            let mean = sum / i64::try_from(frame.len()).unwrap_or(1);
+            i16::try_from(mean).unwrap_or(0)
+        })
+        .collect()
+}
+
+/// RMS level of the recording in whole dBFS, for the log; `-120` for silence.
+fn level_dbfs(samples: &[i16]) -> i32 {
+    if samples.is_empty() {
+        return -120;
+    }
+    let sum: f64 = samples.iter().map(|s| f64::from(*s).powi(2)).sum();
+    #[allow(clippy::cast_precision_loss)] // a level for a log line
+    let rms = (sum / samples.len() as f64).sqrt() / 32_768.0;
+    if rms <= 1e-6 {
+        return -120;
+    }
+    #[allow(clippy::cast_possible_truncation)] // −120..=0
+    let level = (20.0 * rms.log10()).round() as i32;
+    level.max(-120)
+}
+
 fn downmix_u16(data: &[u16], channels: usize) -> Vec<i16> {
     data.chunks(channels.max(1))
         .map(|frame| {
@@ -425,5 +493,42 @@ mod logging {
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
             .try_init();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+
+    use super::{downmix_i16, downmix_i32, hand_off, level_dbfs};
+
+    #[test]
+    fn stereo_is_averaged_to_mono_for_every_format() {
+        assert_eq!(downmix_i16(&[100, 300, -50, 50], 2), vec![200, 0]);
+        assert_eq!(
+            downmix_i32(&[i32::MAX, i32::MAX, i32::MIN, 0], 2),
+            vec![32_767, -16_384]
+        );
+    }
+
+    #[test]
+    fn a_full_queue_drops_and_counts_instead_of_blocking() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let dropped = AtomicU64::new(0);
+        hand_off(&sender, &dropped, vec![1]);
+        hand_off(&sender, &dropped, vec![2]);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(receiver.recv().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn the_level_is_in_whole_dbfs() {
+        assert_eq!(level_dbfs(&[]), -120);
+        assert_eq!(level_dbfs(&[0; 64]), -120);
+        assert_eq!(level_dbfs(&[32_767, -32_767]), 0);
+        assert_eq!(level_dbfs(&[3_277, -3_277]), -20);
     }
 }

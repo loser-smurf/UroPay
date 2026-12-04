@@ -134,6 +134,9 @@ pub struct Labels {
     pub ov_ok: &'static str,
     pub ov_cancelled_short: &'static str,
     pub ov_sent: &'static str,
+    pub ov_needs_rpc: &'static str,
+    pub ov_rpc_hint: &'static str,
+    pub rpc_default: &'static str,
 }
 
 const EN: Labels = Labels {
@@ -269,6 +272,9 @@ const EN: Labels = Labels {
     ov_ok: "OK",
     ov_cancelled_short: "Cancelled",
     ov_sent: "Sent",
+    ov_needs_rpc: "Sepolia RPC needed",
+    ov_rpc_hint: "Settings and keys… → Settings → Sepolia RPC URL (https://…).",
+    rpc_default: "default (PublicNode)",
 };
 
 const RU: Labels = Labels {
@@ -404,6 +410,9 @@ const RU: Labels = Labels {
     ov_ok: "OK",
     ov_cancelled_short: "Отменено",
     ov_sent: "Отправлено",
+    ov_needs_rpc: "Нужен RPC-узел Sepolia",
+    ov_rpc_hint: "«Настройки и ключи…» → «Настройки» → RPC-URL Sepolia (https://…).",
+    rpc_default: "по умолчанию (PublicNode)",
 };
 
 /// Labels for the locale.
