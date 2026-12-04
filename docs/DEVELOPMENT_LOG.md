@@ -1452,3 +1452,82 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
 | JXA-запрос к «Контактам» (только счётчики, без данных) | AppleEvent timed out (-1712) через 120 с — вероятно, ждал разрешения Automation |
 
 **Не проверено:** живой импорт, вид раздела «Контакты», ENS-контакт до подписи.
+
+### 2026-12-04 — имена контактов в запросе к Gemini (5.3, 9.2; ADR 0018)
+
+- `Client::understand_with_contacts`: между инструкцией и аудио — часть с JSON-массивом имён;
+  `prompt_contacts` отбрасывает непригодные имена, дубли и всё сверх 256; без имён тело прежнее.
+- `intent::contact_names` читает имена из `contacts.json` (или `--contacts`); их получают
+  `voice::recognize` (плашка, окно), `voice::understand`/`capture_intent` (`uropay app`,
+  `uropay voice`) и `intent::understand` (`uropay intent`). Расшифровка имён не получает.
+- Проверки: `cargo fmt --all -- --check` ok; `cargo clippy --workspace --all-targets -- -D
+  warnings` ok; `cargo test --workspace --no-fail-fast` — 365 passed, **3 failed** (те же
+  `uropay-voice`), 8 ignored.
+- **Не проверено:** ответ живого Gemini со списком имён — в Keychain нет ключа Gemini.
+
+### 2026-12-04 — модель Gemini и ключ Gemini без Touch ID для старых записей
+
+- Gemini ответил 404: «models/gemini-2.5-flash is no longer available to new users … use
+  models/gemini-3.5-flash-lite». `DEFAULT_MODEL` → `gemini-3.5-flash-lite` (`--model`
+  по-прежнему переопределяет).
+- Разработчик видел Touch ID при запросе к Gemini: ключ был сохранён сборкой с
+  `USER_PRESENCE` для всех элементов; флаги элемента Keychain не меняются на месте.
+  `gemini_key::load` — единственная точка чтения ключа Gemini: без маркера `gemini-key-v2`
+  (пустой файл, `0600`) первое чтение (последний запрос отпечатка) пересохраняет ключ без
+  присутствия и ставит маркер; окно настроек сохраняет ключ через `gemini_key::store`, которое
+  тоже ставит маркер. Ключ кошелька не затрагивается.
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 366 passed, **3 failed**
+  (те же `uropay-voice`), 8 ignored.
+- **Не проверено:** живой ответ `gemini-3.5-flash-lite` и пропадание Touch ID после
+  пересохранения — проверяет разработчик.
+
+### 2026-12-04 — клиент Gemini: модель в настройках, ошибки API, запасной режим, JSON для пользователя
+
+- `Config::gemini_model` (`config.json`, старые файлы читаются: поле необязательное),
+  `config::validate_model_name`; окно настроек — поле «Модель Gemini»; `uropay settings
+  --gemini-model/--clear-gemini-model`; `voice::model_for`: явный `--model` важнее настройки.
+- `Error::{GeminiModelUnavailable, GeminiKeyInvalid, GeminiRateLimited, GeminiBlocked}` с
+  русскими сообщениями; `gemini::api_error` разбирает код и `error.details[0].reason`.
+- `Client::ask`: JSON-режим, при HTTP 400 о `responseMimeType`/`responseSchema` — один повтор
+  без него; `strip_json_fence` снимает только одну обёртку markdown-блока.
+- `Client::understand_detailed` → `Understood { intent, json }`; `Recognition::json`;
+  плашка — сворачиваемый «Ответ Gemini (JSON)», окно — JSON в результате распознавания.
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 370 passed, **3 failed**
+  (те же `uropay-voice`), 8 ignored.
+- **Не проверено:** живой запрос к `gemini-3.5-flash-lite`.
+
+### 2026-12-04 — новый вид голосовой плашки
+
+- `menubar/theme.rs`: палитра светлой и тёмной темы, системный шрифт Arial при наличии (иначе
+  встроенный шрифт egui), карточка со скруглением и тенью, нарисованные значки (полосы голоса,
+  индикатор работы, «!», галочка, отпечаток), кнопки.
+- `menubar/overlay.rs`: прозрачное окно поверх всех, не забирает фокус, вверху по центру
+  (80 pt от верха — не перекрывает системный диалог Touch ID), размер меняется по этапу:
+  капсула «Слушаю…» / «Понимаю команду…» / «Не услышал команду»; карточка перевода или обмена
+  (крупная сумма, получатель, чип с ENS или коротким адресом, «Показать JSON», строки карточки
+  `flow`, «Отмена» / «Подтвердить»); «Приложите палец к Touch ID» без кнопки закрытия;
+  «Готово» с анимацией галочки, номером блока и ссылкой на Etherscan; честный «Отправлено» для
+  `Pending`; «Нужна настройка Gemini» с кнопкой «Открыть настройки»; ошибка; баланс; «Отменено».
+- Таймеры: без ответа на карточке 60 с — **отмена**; итоговые экраны закрываются сами.
+- Логика не изменилась: подтверждение — `flow::Confirm`, отправка — `flow::send_*`, Touch ID —
+  при чтении ключа кошелька. Новые тесты: таймаут решения — отмена, анимация галочки,
+  сокращение хеша.
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 373 passed, **3 failed**
+  (те же `uropay-voice`), 8 ignored. Бандл пересобран `./scripts/run.sh`; капсула «Слушаю…»
+  открыта и снята скриншотом (прозрачный фон, тень), без речи закрылась сама.
+- **Не проверено глазами:** карточка, Touch ID, «Готово» и экраны ошибок — для них нужен живой
+  голос и ключ Gemini.
+
+### 2026-12-04 — плашка поверх полноэкранных приложений
+
+- `menubar/float.rs`: `event_loop_hook` (Accessory, запуск не выводит UroPay вперёд) и
+  `float_over_everything` — окно плашки на всех Spaces, поверх полноэкранных приложений
+  (`FullScreenAuxiliary`, уровень `NSStatusWindowLevel`), не прячется при деактивации,
+  показывается без активации приложения.
+- Окно берётся из `NSApplication.windows` (в процессе плашки оно одно), а не разыменованием
+  указателя `NSView` из `raw-window-handle`: все вызовы AppKit в `objc2-app-kit` 0.3 безопасные,
+  `unsafe_code = forbid` в силе. Зависимости `objc2` 0.6 и `objc2-app-kit` 0.3 — те же версии,
+  что уже тянет winit (в `Cargo.lock` добавились только ссылки из `uropay`).
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 373 passed, **3 failed**
+  (те же `uropay-voice`), 8 ignored. Бандл пересобран; плашка «Listening…» открыта поверх
+  полноэкранного VS Code на текущем Space (скриншот).

@@ -45,3 +45,4 @@
 | `0015-transcript-in-recognition-test.md` | Расшифровка сказанного в окне: отдельный запрос Gemini со своей схемой, очистка и `Transcript` с скрытым `Debug`; намерение не затрагивает |
 | `0016-signed-app-bundle.md` | Подписанный `UroPay.app` (Apple Development + профиль) для data-protection keychain с Touch ID; `scripts/build_app.sh` |
 | `0017-wake-word-overlay.md` | Wake word «Уро» локально через Vosk (первое слово, без грамматики), плашка «Слушаю» с карточкой через `flow::Confirm`, ключ Gemini без Touch ID |
+| `0018-contact-names-to-gemini.md` | Имена контактов (без адресов, ≤256, отфильтрованы) уходят в Gemini, чтобы «виталику» находил «Vitalik Buterin»; адрес — только из локальной книги по точному имени |
