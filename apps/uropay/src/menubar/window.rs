@@ -1,0 +1,1002 @@
+//! The settings window: status, wallet key, Gemini key, RPC and limits.
+//!
+//! What this window may do, and nothing more (ADR 0013):
+//!
+//! - **write** secrets into the Keychain through the library calls the CLI uses:
+//!   `wallet::import` for the wallet (USER_PRESENCE item, address check, `wallet.json`),
+//!   `KeychainStore::store` / `delete` for the Gemini key;
+//! - **check** that items exist with `exists`, which reads no secret and raises no prompt;
+//! - **save** non-secret settings and the RPC URL with `Config::save` (validated, `0600`,
+//!   atomic) — the same as `uropay settings`.
+//!
+//! - **voice** (ADR 0014): pick the microphone, test it through `voice-listener` (levels
+//!   only, no Gemini), and recognize one command through the same `voice` path as
+//!   `uropay voice` — that path reads the Gemini key (Touch ID). The result is shown as text;
+//!   no plan is built, nothing is signed.
+//!
+//! It never reads the wallet key, never shows a key, never prints the RPC URL, never signs and
+//! never sends. Secret fields are password fields over `Zeroizing<String>`; after use the buffer is
+//! wiped and egui's per-field state (its undo history holds copies of the text) is dropped.
+//! Keychain work runs on a worker thread so the window stays responsive while macOS shows
+//! the Touch ID prompt.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use eframe::egui;
+use zeroize::{Zeroize, Zeroizing};
+
+use uropay_core::{config, Config, Error, Locale, UsdCents};
+use uropay_intent::Intent;
+use uropay_signer::macos::MacKeychain;
+use uropay_signer::{mnemonic, wallet, Item, KeychainStore, StateFile, WalletKey};
+
+use super::text::{labels, Labels};
+use super::usd;
+use crate::voice;
+
+/// Longest Gemini key accepted; real keys are about 40 characters.
+const MAX_GEMINI_KEY_LEN: usize = 256;
+
+/// Opens the window and blocks until it is closed.
+///
+/// # Errors
+///
+/// A message when the configuration path is unknown or the window cannot be created.
+pub fn run() -> Result<(), String> {
+    let path = config::default_path().map_err(|error| error.to_string())?;
+    let loaded = Config::load_or_default(&path).ok();
+    let ru = loaded
+        .as_ref()
+        .is_some_and(|config| config.locale == Locale::Ru);
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(labels(ru).window_title)
+            .with_inner_size([500.0, 760.0])
+            .with_min_inner_size([440.0, 480.0])
+            .with_active(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "UroPay",
+        options,
+        Box::new(move |_creation| Ok(Box::new(SettingsWindow::new(path, loaded)))),
+    )
+    .map_err(|error| format!("window: {error}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalletInput {
+    PrivateKey,
+    Mnemonic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Job {
+    ImportWallet,
+    StoreGemini,
+    DeleteGemini,
+    Devices,
+    MicTest,
+    Recognize,
+}
+
+impl Job {
+    const fn uses_microphone(self) -> bool {
+        matches!(self, Self::MicTest | Self::Recognize)
+    }
+}
+
+/// What a worker thread sends back.
+enum Msg {
+    /// A listener event name (or `voice::UNDERSTANDING`), for the live status line.
+    Progress(String),
+    /// Final result of a job that ends in a message.
+    Text(Result<String, String>),
+    /// Final result of listing microphones.
+    Devices(Result<Vec<String>, String>),
+}
+
+struct Notice {
+    ok: bool,
+    text: String,
+}
+
+impl Notice {
+    fn ok(text: impl Into<String>) -> Option<Self> {
+        Some(Self {
+            ok: true,
+            text: text.into(),
+        })
+    }
+
+    fn error(text: impl Into<String>) -> Option<Self> {
+        Some(Self {
+            ok: false,
+            text: text.into(),
+        })
+    }
+}
+
+/// What is stored, without reading any secret.
+struct Status {
+    address: Option<String>,
+    wallet_in_keychain: bool,
+    gemini: bool,
+}
+
+impl Status {
+    fn read() -> Self {
+        let keychain = MacKeychain::new();
+        Self {
+            address: StateFile::default_path()
+                .and_then(|state| wallet::address(&state))
+                .ok()
+                .map(|address| address.to_string()),
+            wallet_in_keychain: keychain.exists(Item::WALLET).unwrap_or(false),
+            gemini: keychain.exists(Item::GEMINI_KEY).unwrap_or(false),
+        }
+    }
+
+    fn has_wallet(&self) -> bool {
+        self.address.is_some() || self.wallet_in_keychain
+    }
+}
+
+struct SettingsWindow {
+    labels: &'static Labels,
+    path: PathBuf,
+    /// `None` when `config.json` exists but cannot be read: then it is not overwritten.
+    config: Option<Config>,
+    status: Status,
+
+    wallet_input: WalletInput,
+    wallet_secret: Zeroizing<String>,
+    derivation_path: String,
+    gemini_secret: Zeroizing<String>,
+    confirm_gemini_delete: bool,
+    rpc_input: Zeroizing<String>,
+
+    slippage: String,
+    per_payment: String,
+    daily: String,
+    locale: Locale,
+    voice_responses: bool,
+    sound_ducking: bool,
+    voice_device: Option<String>,
+    devices: Vec<String>,
+    devices_requested: bool,
+    voice_progress: Option<String>,
+
+    wallet_notice: Option<Notice>,
+    gemini_notice: Option<Notice>,
+    settings_notice: Option<Notice>,
+    voice_notice: Option<Notice>,
+
+    job: Option<(Job, Receiver<Msg>)>,
+    focused: bool,
+}
+
+/// egui ids of the secret fields, so their state can be dropped after use.
+fn wallet_field() -> egui::Id {
+    egui::Id::new("uropay.wallet-secret")
+}
+
+fn gemini_field() -> egui::Id {
+    egui::Id::new("uropay.gemini-secret")
+}
+
+fn rpc_field() -> egui::Id {
+    egui::Id::new("uropay.rpc-url")
+}
+
+/// Drops egui's state for a field: cursor and the undo history, which holds copies of the text.
+fn forget_field(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+}
+
+impl SettingsWindow {
+    fn new(path: PathBuf, config: Option<Config>) -> Self {
+        let shown = config.clone().unwrap_or_default();
+        let ru = shown.locale == Locale::Ru;
+        let labels = labels(ru);
+        Self {
+            labels,
+            settings_notice: if config.is_none() {
+                Notice::error(labels.settings_unreadable)
+            } else {
+                None
+            },
+            path,
+            config,
+            status: Status::read(),
+            wallet_input: WalletInput::PrivateKey,
+            wallet_secret: Zeroizing::new(String::new()),
+            derivation_path: mnemonic::ETH_DERIVATION_PATH.to_owned(),
+            gemini_secret: Zeroizing::new(String::new()),
+            confirm_gemini_delete: false,
+            rpc_input: Zeroizing::new(String::new()),
+            slippage: shown.slippage_bps.to_string(),
+            per_payment: usd::format_cents(shown.limits.per_payment.as_cents()),
+            daily: usd::format_cents(shown.limits.daily.as_cents()),
+            locale: shown.locale,
+            voice_responses: shown.voice_responses,
+            sound_ducking: shown.sound_ducking,
+            voice_device: shown.voice_device.clone(),
+            devices: Vec::new(),
+            devices_requested: false,
+            voice_progress: None,
+            wallet_notice: None,
+            gemini_notice: None,
+            voice_notice: None,
+            job: None,
+            focused: false,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn running(&self) -> Option<Job> {
+        self.job.as_ref().map(|(job, _)| *job)
+    }
+
+    /// Language of error messages: the saved one, so it matches the rest of UroPay.
+    fn locale(&self) -> Locale {
+        self.config
+            .as_ref()
+            .map_or(self.locale, |config| config.locale)
+    }
+
+    /// Runs Keychain and microphone work off the UI thread; `poll_job` collects the result.
+    /// `work` gets a reporter for live progress.
+    fn start_job(
+        &mut self,
+        ctx: &egui::Context,
+        job: Job,
+        work: impl FnOnce(&dyn Fn(&str)) -> Msg + Send + 'static,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            // The window may already be closed; then nobody needs the answer.
+            let report = |name: &str| {
+                let _ = sender.send(Msg::Progress(name.to_owned()));
+                repaint.request_repaint();
+            };
+            let outcome = work(&report);
+            let _ = sender.send(outcome);
+            repaint.request_repaint();
+        });
+        self.voice_progress = None;
+        self.job = Some((job, receiver));
+    }
+
+    fn poll_job(&mut self) {
+        loop {
+            let Some((job, receiver)) = &self.job else {
+                return;
+            };
+            let job = *job;
+            let message = match receiver.try_recv() {
+                Ok(message) => message,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Msg::Text(Err("worker stopped".to_owned())),
+            };
+            match message {
+                Msg::Progress(name) => {
+                    self.voice_progress = Some(name);
+                    continue;
+                }
+                Msg::Devices(result) => {
+                    self.finish_job();
+                    match result {
+                        Ok(devices) => self.devices = devices,
+                        Err(text) => self.voice_notice = Notice::error(text),
+                    }
+                }
+                Msg::Text(result) => {
+                    self.finish_job();
+                    let notice = match result {
+                        Ok(text) => Notice::ok(text),
+                        Err(text) => Notice::error(text),
+                    };
+                    match job {
+                        Job::ImportWallet => self.wallet_notice = notice,
+                        Job::StoreGemini | Job::DeleteGemini => self.gemini_notice = notice,
+                        Job::Devices | Job::MicTest | Job::Recognize => self.voice_notice = notice,
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    fn finish_job(&mut self) {
+        self.job = None;
+        self.voice_progress = None;
+        self.status = Status::read();
+    }
+
+    fn load_devices(&mut self, ctx: &egui::Context) {
+        self.devices_requested = true;
+        let locale = self.locale();
+        self.start_job(ctx, Job::Devices, move |_| {
+            Msg::Devices(voice::list_devices().map_err(|error| error.localized(locale)))
+        });
+    }
+
+    /// Records one command through the listener and reports levels. No Gemini, no key.
+    fn test_microphone(&mut self, ctx: &egui::Context) {
+        self.voice_notice = None;
+        let device = self.voice_device.clone();
+        let labels = self.labels;
+        let locale = self.locale();
+        self.start_job(ctx, Job::MicTest, move |report| {
+            let result = voice::record(device.as_deref(), &mut |name| report(name));
+            Msg::Text(
+                result
+                    .map(|recording| describe_recording(labels, &recording))
+                    .map_err(|error| error.localized(locale)),
+            )
+        });
+    }
+
+    /// Records one command and recognizes it through Gemini, as `uropay voice` does, but
+    /// stops at the validated intent: no plan, no signature.
+    fn recognize(&mut self, ctx: &egui::Context) {
+        self.voice_notice = None;
+        let device = self.voice_device.clone();
+        let labels = self.labels;
+        let locale = self.locale();
+        let config = self.config.clone().unwrap_or_default();
+        self.start_job(ctx, Job::Recognize, move |report| {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return Msg::Text(Err(labels.runtime_failed.to_owned()));
+            };
+            let result =
+                runtime.block_on(voice::recognize(&config, device.as_deref(), &mut |name| {
+                    report(name)
+                }));
+            Msg::Text(
+                result
+                    .map(|recognition| describe_recognition(labels, locale, &recognition))
+                    .map_err(|error| error.localized(locale)),
+            )
+        });
+    }
+
+    fn import_wallet(&mut self, ctx: &egui::Context) {
+        // Move the buffer out (no copy) and leave an empty one behind.
+        let secret = Zeroizing::new(std::mem::take(&mut *self.wallet_secret));
+        forget_field(ctx, wallet_field());
+        let input = self.wallet_input;
+        let path = self.derivation_path.trim().to_owned();
+        let done = self.labels.imported;
+        let locale = self.locale();
+
+        self.start_job(ctx, Job::ImportWallet, move |_| {
+            let imported = (|| -> Result<String, Error> {
+                let key = match input {
+                    WalletInput::PrivateKey => WalletKey::parse(&secret),
+                    WalletInput::Mnemonic => mnemonic::derive(&secret, &path),
+                }?;
+                drop(secret);
+                let state = StateFile::default_path()?;
+                let address = wallet::import(&MacKeychain::new(), &state, &key)?;
+                Ok(format!("{done}: {address}"))
+            })();
+            Msg::Text(imported.map_err(|error| error.localized(locale)))
+        });
+    }
+
+    fn store_gemini(&mut self, ctx: &egui::Context) {
+        let mut secret = Zeroizing::new(std::mem::take(&mut *self.gemini_secret));
+        forget_field(ctx, gemini_field());
+        if !gemini_key_is_plausible(&secret) {
+            secret.zeroize();
+            self.gemini_notice = Notice::error(self.labels.gemini_invalid);
+            return;
+        }
+        let done = self.labels.gemini_saved;
+        let locale = self.locale();
+        self.start_job(ctx, Job::StoreGemini, move |_| {
+            Msg::Text(
+                MacKeychain::new()
+                    .store(Item::GEMINI_KEY, secret.trim().as_bytes())
+                    .map(|()| done.to_owned())
+                    .map_err(|error| error.localized(locale)),
+            )
+        });
+    }
+
+    fn delete_gemini(&mut self, ctx: &egui::Context) {
+        self.confirm_gemini_delete = false;
+        let done = self.labels.gemini_deleted;
+        let locale = self.locale();
+        self.start_job(ctx, Job::DeleteGemini, move |_| {
+            Msg::Text(
+                MacKeychain::new()
+                    .delete(Item::GEMINI_KEY)
+                    .map(|()| done.to_owned())
+                    .map_err(|error| error.localized(locale)),
+            )
+        });
+    }
+
+    /// Builds the next configuration from the fields; `clear_rpc` removes the endpoint.
+    fn save_settings(&mut self, ctx: &egui::Context, clear_rpc: bool) {
+        let labels = self.labels;
+        let Some(current) = &self.config else {
+            self.settings_notice = Notice::error(labels.settings_unreadable);
+            return;
+        };
+        let Ok(slippage) = self.slippage.trim().parse::<u16>() else {
+            self.settings_notice = Notice::error(labels.bad_slippage);
+            return;
+        };
+        let (Some(per_payment), Some(daily)) = (
+            usd::parse_cents(&self.per_payment),
+            usd::parse_cents(&self.daily),
+        ) else {
+            self.settings_notice = Notice::error(labels.bad_amount);
+            return;
+        };
+
+        if let Some(device) = &self.voice_device {
+            if !device_name_is_acceptable(device) {
+                self.settings_notice = Notice::error(labels.bad_device);
+                return;
+            }
+        }
+
+        let mut next = current.clone();
+        next.slippage_bps = slippage;
+        next.limits.per_payment = UsdCents::from_cents(per_payment);
+        next.limits.daily = UsdCents::from_cents(daily);
+        next.locale = self.locale;
+        next.voice_responses = self.voice_responses;
+        next.sound_ducking = self.sound_ducking;
+        next.voice_device = self.voice_device.clone();
+        if clear_rpc {
+            next.rpc_url = None;
+        } else if !self.rpc_input.trim().is_empty() {
+            next.rpc_url = Some(self.rpc_input.trim().to_owned());
+        }
+
+        // `save` validates first (slippage range, limits order, HTTPS-only RPC) and writes
+        // atomically with mode 0600. Its error messages never echo the URL.
+        let locale = self.locale();
+        match next.save(&self.path) {
+            Ok(()) => {
+                self.rpc_input.zeroize();
+                forget_field(ctx, rpc_field());
+                self.labels = labels_for(next.locale);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                    self.labels.window_title.to_owned(),
+                ));
+                self.config = Some(next);
+                self.settings_notice = Notice::ok(self.labels.settings_saved);
+            }
+            Err(error) => self.settings_notice = Notice::error(error.localized(locale)),
+        }
+    }
+
+    fn status_ui(&self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        egui::Grid::new("status")
+            .num_columns(2)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(l.network);
+                ui.label("Ethereum Sepolia · 11155111");
+                ui.end_row();
+
+                ui.label(l.wallet);
+                match &self.status.address {
+                    Some(address) => ui.monospace(address),
+                    None => ui.weak(l.not_imported),
+                };
+                ui.end_row();
+
+                ui.label(l.gemini_key);
+                presence(ui, self.status.gemini, l.present, l.missing);
+                ui.end_row();
+
+                ui.label(l.rpc);
+                let rpc = self
+                    .config
+                    .as_ref()
+                    .is_some_and(|config| config.rpc_url.is_some());
+                presence(ui, rpc, l.configured, l.not_configured);
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.weak(l.network_note);
+    }
+
+    fn wallet_ui(&mut self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        if self.status.has_wallet() {
+            ui.label(l.wallet_present_note);
+        } else {
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut self.wallet_input,
+                    WalletInput::PrivateKey,
+                    l.private_key,
+                );
+                ui.selectable_value(&mut self.wallet_input, WalletInput::Mnemonic, l.mnemonic);
+            });
+            let hint = match self.wallet_input {
+                WalletInput::PrivateKey => l.private_key_hint,
+                WalletInput::Mnemonic => l.mnemonic_hint,
+            };
+            ui.add(
+                egui::TextEdit::singleline(&mut *self.wallet_secret)
+                    .id(wallet_field())
+                    .password(true)
+                    .hint_text(hint)
+                    .desired_width(f32::INFINITY),
+            );
+            if self.wallet_input == WalletInput::Mnemonic {
+                ui.horizontal(|ui| {
+                    ui.label(l.derivation_path);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.derivation_path)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+            }
+            let ready = !self.wallet_secret.trim().is_empty();
+            if ui.add_enabled(ready, egui::Button::new(l.import)).clicked() {
+                self.import_wallet(ui.ctx());
+            }
+            ui.weak(l.wallet_note);
+        }
+        if self.running() == Some(Job::ImportWallet) {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(l.waiting_touch_id);
+            });
+        }
+        notice_ui(ui, self.wallet_notice.as_ref());
+    }
+
+    fn gemini_ui(&mut self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        if self.status.gemini {
+            ui.label(l.gemini_present_note);
+            ui.horizontal(|ui| {
+                if self.confirm_gemini_delete {
+                    if ui.button(l.confirm_delete).clicked() {
+                        self.delete_gemini(ui.ctx());
+                    }
+                    if ui.button("×").clicked() {
+                        self.confirm_gemini_delete = false;
+                    }
+                } else if ui.button(l.delete).clicked() {
+                    self.confirm_gemini_delete = true;
+                }
+            });
+        } else {
+            ui.add(
+                egui::TextEdit::singleline(&mut *self.gemini_secret)
+                    .id(gemini_field())
+                    .password(true)
+                    .hint_text(l.gemini_hint)
+                    .desired_width(f32::INFINITY),
+            );
+            let ready = !self.gemini_secret.trim().is_empty();
+            if ui
+                .add_enabled(ready, egui::Button::new(l.save_to_keychain))
+                .clicked()
+            {
+                self.store_gemini(ui.ctx());
+            }
+        }
+        notice_ui(ui, self.gemini_notice.as_ref());
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        let rpc_configured = self
+            .config
+            .as_ref()
+            .is_some_and(|config| config.rpc_url.is_some());
+
+        ui.label(l.rpc_url);
+        // A keyed endpoint is a secret: masked while typed, never shown back.
+        ui.add(
+            egui::TextEdit::singleline(&mut *self.rpc_input)
+                .id(rpc_field())
+                .password(true)
+                .hint_text(if rpc_configured {
+                    l.rpc_hint_replace
+                } else {
+                    l.rpc_hint_new
+                })
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(6.0);
+
+        egui::Grid::new("settings")
+            .num_columns(2)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(l.slippage);
+                ui.add(egui::TextEdit::singleline(&mut self.slippage).desired_width(90.0));
+                ui.end_row();
+
+                ui.label(l.per_payment);
+                ui.add(egui::TextEdit::singleline(&mut self.per_payment).desired_width(90.0));
+                ui.end_row();
+
+                ui.label(l.daily);
+                ui.add(egui::TextEdit::singleline(&mut self.daily).desired_width(90.0));
+                ui.end_row();
+
+                ui.label(l.language);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.locale, Locale::En, "English");
+                    ui.selectable_value(&mut self.locale, Locale::Ru, "Русский");
+                });
+                ui.end_row();
+            });
+        ui.checkbox(&mut self.voice_responses, l.voice_responses);
+        ui.checkbox(&mut self.sound_ducking, l.sound_ducking);
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            let writable = self.config.is_some();
+            if ui
+                .add_enabled(writable, egui::Button::new(l.save_settings))
+                .clicked()
+            {
+                self.save_settings(ui.ctx(), false);
+            }
+            if rpc_configured && ui.button(l.clear_rpc).clicked() {
+                self.save_settings(ui.ctx(), true);
+            }
+        });
+        notice_ui(ui, self.settings_notice.as_ref());
+    }
+
+    /// Microphone choice, microphone test and command recognition. Stays interactive while
+    /// a recording runs, so it can be cancelled.
+    fn voice_ui(&mut self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        let busy = self.busy();
+        let running = self.running();
+
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(l.microphone);
+                let selected = self
+                    .voice_device
+                    .clone()
+                    .unwrap_or_else(|| l.default_mic.to_owned());
+                let devices = &self.devices;
+                let choice = &mut self.voice_device;
+                egui::ComboBox::from_id_salt("uropay.microphone")
+                    .selected_text(selected)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(choice, None, l.default_mic);
+                        for name in devices {
+                            ui.selectable_value(choice, Some(name.clone()), name);
+                        }
+                    });
+                if ui.button(l.refresh_devices).clicked() {
+                    self.load_devices(ui.ctx());
+                }
+            });
+            ui.weak(l.mic_save_hint);
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                if ui.button(l.test_mic).clicked() {
+                    self.test_microphone(ui.ctx());
+                }
+                if ui
+                    .add_enabled(self.status.gemini, egui::Button::new(l.recognize))
+                    .clicked()
+                {
+                    self.recognize(ui.ctx());
+                }
+            });
+            if !self.status.gemini {
+                ui.weak(l.needs_gemini);
+            }
+        });
+
+        if let Some(job) = running.filter(|job| job.uses_microphone()) {
+            let understanding = self.voice_progress.as_deref() == Some(voice::UNDERSTANDING);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(progress_label(l, self.voice_progress.as_deref()));
+                // Once the audio is with Gemini there is nothing left to cancel locally.
+                if !understanding && ui.button(l.cancel).clicked() {
+                    voice::cancel_current();
+                }
+            });
+            if job == Job::Recognize && understanding {
+                ui.weak(l.audio_not_kept);
+            }
+        }
+        notice_ui(ui, self.voice_notice.as_ref());
+    }
+}
+
+impl eframe::App for SettingsWindow {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.focused {
+            // Started from the menu-bar process, the window must come to the front itself.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.focused = true;
+        }
+        self.poll_job();
+        if !self.devices_requested && !self.busy() {
+            self.load_devices(ctx);
+        }
+
+        let busy = self.busy();
+        let running = self.running();
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let l = self.labels;
+                section(ui, l.status, |ui| self.status_ui(ui));
+                ui.add_enabled_ui(!busy, |ui| {
+                    section(ui, l.wallet_section, |ui| self.wallet_ui(ui));
+                    section(ui, l.gemini_section, |ui| self.gemini_ui(ui));
+                });
+                section(ui, l.voice_section, |ui| self.voice_ui(ui));
+                ui.add_enabled_ui(!busy, |ui| {
+                    section(ui, l.settings_section, |ui| self.settings_ui(ui));
+                });
+                let shown_elsewhere = matches!(
+                    running,
+                    Some(Job::ImportWallet | Job::MicTest | Job::Recognize)
+                );
+                if busy && !shown_elsewhere {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(l.busy);
+                    });
+                }
+            });
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.wallet_secret.zeroize();
+        self.gemini_secret.zeroize();
+        self.rpc_input.zeroize();
+    }
+}
+
+fn labels_for(locale: Locale) -> &'static Labels {
+    labels(locale == Locale::Ru)
+}
+
+fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(8.0);
+    ui.heading(title);
+    ui.add_space(4.0);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        body(ui);
+    });
+}
+
+fn presence(ui: &mut egui::Ui, present: bool, yes: &str, no: &str) {
+    if present {
+        ui.colored_label(
+            egui::Color32::from_rgb(0x2e, 0x9e, 0x5b),
+            format!("● {yes}"),
+        );
+    } else {
+        ui.colored_label(egui::Color32::from_rgb(0xc0, 0x6c, 0x00), format!("○ {no}"));
+    }
+}
+
+fn notice_ui(ui: &mut egui::Ui, notice: Option<&Notice>) {
+    if let Some(notice) = notice {
+        let color = if notice.ok {
+            egui::Color32::from_rgb(0x2e, 0x9e, 0x5b)
+        } else {
+            egui::Color32::from_rgb(0xd0, 0x3a, 0x2f)
+        };
+        ui.colored_label(color, &notice.text);
+    }
+}
+
+/// Status line for the listener event last seen.
+fn progress_label(l: &Labels, event: Option<&str>) -> &'static str {
+    match event {
+        Some("recording") => l.say_command,
+        Some("speech") => l.hearing,
+        Some("silence" | "truncated" | "done") => l.recorded,
+        Some("timeout") => l.no_speech_yet,
+        Some(name) if name == voice::UNDERSTANDING => l.understanding,
+        _ => l.starting_mic,
+    }
+}
+
+/// Microphone test result: length and integer levels. The audio itself is dropped.
+fn describe_recording(l: &Labels, recording: &voice::Recording) -> String {
+    let levels = recording.levels();
+    let mut text = format!(
+        "{}: {} ms, {} {} %, {} {} %",
+        l.mic_ok,
+        recording.duration_ms(),
+        l.peak,
+        levels.peak_percent,
+        l.average,
+        levels.rms_percent
+    );
+    if recording.truncated {
+        text.push_str(&format!(" ({})", l.truncated));
+    }
+    if levels.peak_percent < 10 {
+        text.push('\n');
+        text.push_str(l.mic_quiet);
+    }
+    text.push('\n');
+    text.push_str(l.audio_not_kept);
+    text
+}
+
+/// «You said: …», «Understood as: …» (or why not), and the reminder that nothing ran.
+fn describe_recognition(l: &Labels, locale: Locale, recognition: &voice::Recognition) -> String {
+    let said = match &recognition.transcript {
+        Ok(transcript) if transcript.is_empty() => format!("{}: —", l.you_said),
+        Ok(transcript) => format!("{}: «{transcript}»", l.you_said),
+        Err(error) => format!("{}: {}", l.transcript_failed, error.localized(locale)),
+    };
+    let meant = match &recognition.intent {
+        Ok(intent) => format!("{}: {}", l.understood_as, describe_intent(l, intent)),
+        Err(error) => format!("{}: {}", l.not_understood, error.localized(locale)),
+    };
+    format!("{said}\n{meant}\n{}", l.intent_note)
+}
+
+/// The validated intent as one line.
+fn describe_intent(l: &Labels, intent: &Intent) -> String {
+    let line = match intent {
+        Intent::Transfer(transfer) => format!(
+            "{}: {} {} → {}",
+            l.intent_transfer,
+            transfer.amount.to_decimal_string(),
+            transfer.token,
+            transfer.recipient
+        ),
+        Intent::Swap(swap) => format!(
+            "{}: {} {} → {}, {} {} bps",
+            l.intent_swap,
+            swap.amount_in.to_decimal_string(),
+            swap.token_in,
+            swap.token_out,
+            l.slippage_word,
+            swap.slippage_bps
+        ),
+        Intent::Balance => l.intent_balance.to_owned(),
+    };
+    line
+}
+
+/// Same rule as `uropay settings --voice-device`.
+fn device_name_is_acceptable(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
+}
+
+/// A Gemini key is one token of printable ASCII; anything else is a paste accident.
+fn gemini_key_is_plausible(key: &str) -> bool {
+    let key = key.trim();
+    !key.is_empty() && key.len() <= MAX_GEMINI_KEY_LEN && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+    use super::{device_name_is_acceptable, gemini_key_is_plausible, progress_label};
+    use crate::menubar::text::labels;
+    use crate::voice::UNDERSTANDING;
+
+    #[test]
+    fn recognition_shows_what_was_said_and_what_it_means() {
+        use super::describe_recognition;
+        use crate::voice::Recognition;
+        use uropay_core::{Error, Locale};
+        use uropay_intent::{Intent, Transcript};
+
+        let l = labels(true);
+        let said = Recognition {
+            transcript: Ok(Transcript::from_untrusted("переведи виталику 10 долларов")),
+            intent: Intent::from_model_json(
+                r#"{"action":"transfer","recipient":"Виталик","token":"USDC","amount":"10"}"#,
+            ),
+        };
+        let text = describe_recognition(l, Locale::Ru, &said);
+        assert!(
+            text.contains("Вы сказали: «переведи виталику 10 долларов»"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Понято как: Перевод: 10 USDC → contact Виталик"),
+            "{text}"
+        );
+        assert!(text.contains(l.intent_note));
+
+        // A failed transcript does not hide the intent, and the other way round.
+        let half = Recognition {
+            transcript: Err(Error::GeminiUnavailable),
+            intent: Err(Error::IntentInvalid {
+                reason: "unsupported action",
+            }),
+        };
+        let text = describe_recognition(l, Locale::Ru, &half);
+        assert!(text.contains(l.transcript_failed), "{text}");
+        assert!(text.contains(l.not_understood), "{text}");
+    }
+
+    #[test]
+    fn device_names_follow_the_cli_rule() {
+        assert!(device_name_is_acceptable("MacBook Pro Microphone"));
+        assert!(device_name_is_acceptable("Микрофон AirPods"));
+        for bad in ["", "   ", "line\nbreak", "bell\u{7}"] {
+            assert!(!device_name_is_acceptable(bad), "{bad:?}");
+        }
+        assert!(!device_name_is_acceptable(&"m".repeat(129)));
+    }
+
+    #[test]
+    fn every_listener_event_has_a_status_line() {
+        let l = labels(true);
+        assert_eq!(progress_label(l, None), l.starting_mic);
+        assert_eq!(progress_label(l, Some("recording")), l.say_command);
+        assert_eq!(progress_label(l, Some("speech")), l.hearing);
+        assert_eq!(progress_label(l, Some("silence")), l.recorded);
+        assert_eq!(progress_label(l, Some("timeout")), l.no_speech_yet);
+        assert_eq!(progress_label(l, Some(UNDERSTANDING)), l.understanding);
+        assert_eq!(progress_label(l, Some("unknown")), l.starting_mic);
+    }
+
+    #[test]
+    fn gemini_key_shape_is_checked_before_the_keychain() {
+        assert!(gemini_key_is_plausible("AIzaSyA-example_key-0123456789"));
+        assert!(gemini_key_is_plausible("  AIzaSyA-example  \n"));
+        for bad in ["", "   ", "two words", "ключ", "tab\tinside"] {
+            assert!(!gemini_key_is_plausible(bad), "{bad:?}");
+        }
+        assert!(!gemini_key_is_plausible(&"a".repeat(257)));
+    }
+
+    #[test]
+    fn the_window_never_reads_a_key_back_or_signs() {
+        // One door (ADR 0011/0013/0014): this window writes secrets, checks existence and
+        // recognizes commands; it never reads the wallet key, plans, signs or sends. The
+        // Gemini key is read only inside `voice::understand`, not here.
+        let source = include_str!("window.rs");
+        for forbidden in [
+            concat!("wallet::", "load"),
+            concat!(".load(", "Item::"),
+            concat!("sign_", "eip1559"),
+            concat!("persist", "ence"),
+            concat!("flow", "::"),
+            concat!("plan_", "transfer"),
+            concat!("plan_", "swap"),
+            concat!("run_", "intent"),
+        ] {
+            assert!(!source.contains(forbidden), "{forbidden}");
+        }
+    }
+}

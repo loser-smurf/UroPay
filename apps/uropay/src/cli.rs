@@ -67,6 +67,18 @@ pub enum Command {
     Wallet(WalletArgs),
     /// Lists, adds and removes custom tokens. Adding verifies the contract on Sepolia.
     Tokens(TokensArgs),
+    /// Puts UroPay in the menu bar; its menu opens the settings and keys window.
+    ///
+    /// The window stores keys in the Keychain and saves settings. It does not sign or send.
+    Menubar(MenubarArgs),
+}
+
+/// Arguments of `uropay menubar`.
+#[derive(Debug, Args)]
+pub struct MenubarArgs {
+    /// Opens the settings window instead of the menu-bar item (used by the menu itself).
+    #[arg(long, hide = true)]
+    pub window: bool,
 }
 
 /// Arguments of `uropay send`.

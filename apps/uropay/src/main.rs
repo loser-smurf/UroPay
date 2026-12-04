@@ -21,6 +21,7 @@ mod i18n;
 mod intent;
 mod logging;
 mod macos_contacts;
+mod menubar;
 mod portfolio;
 mod settings;
 mod sound;
@@ -42,8 +43,31 @@ use uropay_uniswap::{min_amount_out, quote_exact_input_single, FEE_TIER};
 use crate::cli::{Cli, Command, PlanArgs, QuoteArgs, SendArgs, SwapArgs};
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     logging::init();
+
+    // Opened as UroPay.app (Finder, Dock, login item): there are no arguments, and the app
+    // is the menu-bar item. From a terminal, `uropay` without a command still prints the
+    // configuration.
+    if cli.command.is_none()
+        && std::env::current_exe()
+            .map(|exe| menubar::is_app_bundle_executable(&exe))
+            .unwrap_or(false)
+    {
+        cli.command = Some(Command::Menubar(cli::MenubarArgs { window: false }));
+    }
+
+    // AppKit needs the main thread and nothing in the menu bar is async: run it before, and
+    // instead of, the runtime.
+    if let Some(Command::Menubar(args)) = &cli.command {
+        return match menubar::run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("uropay: menubar: {message}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -110,6 +134,8 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Wallet(args)) => wallet_cmd::run(&args),
         Some(Command::Tokens(args)) => tokens::run(&config, &args).await,
         Some(Command::Swap(args)) => swap(&config, args).await,
+        // Handled in `main` before the runtime starts.
+        Some(Command::Menubar(_)) => Ok(()),
     }
 }
 
@@ -342,6 +368,7 @@ fn print_summary(config: &Config) {
     );
     println!(
         "Read-only: `check`, `balance`, `plan`, `quote`, `intent`, `contacts`, `settings`.\n\
-         Sending: `send`, `swap`, `voice` (plan only), `app` (card + Touch ID + receipt)."
+         Sending: `send`, `swap`, `voice` (plan only), `app` (card + Touch ID + receipt).\n\
+         Menu bar: `menubar` (settings and keys window; stores keys, never signs)."
     );
 }

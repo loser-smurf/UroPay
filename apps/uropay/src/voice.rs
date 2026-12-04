@@ -32,11 +32,68 @@ use uropay_voice::wav_16k_mono;
 use crate::cli::{IntentArgs, VoiceArgs};
 use crate::intent;
 
-/// What the listener said about one command.
-struct Recording {
-    sample_rate: u32,
-    truncated: bool,
+/// What the listener said about one command. Lives in memory only; never written to disk.
+pub struct Recording {
+    /// Sample rate reported by the listener.
+    pub sample_rate: u32,
+    /// The 15 s cap cut the command short.
+    pub truncated: bool,
     samples: Vec<i16>,
+}
+
+/// Input levels of a recording, in whole percent of full scale. Integers only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Levels {
+    /// Loudest sample.
+    pub peak_percent: u8,
+    /// Root mean square over the whole command.
+    pub rms_percent: u8,
+}
+
+impl Recording {
+    /// Length of the command in milliseconds.
+    #[must_use]
+    pub fn duration_ms(&self) -> u64 {
+        u64::try_from(self.samples.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(1_000)
+            / u64::from(self.sample_rate.max(1))
+    }
+
+    /// Peak and RMS level, for the microphone test.
+    #[must_use]
+    pub fn levels(&self) -> Levels {
+        levels_of(&self.samples)
+    }
+}
+
+/// Integer peak and RMS of `samples` as percent of `i16` full scale.
+fn levels_of(samples: &[i16]) -> Levels {
+    const FULL_SCALE: u64 = 32_767;
+    if samples.is_empty() {
+        return Levels {
+            peak_percent: 0,
+            rms_percent: 0,
+        };
+    }
+    let peak = samples
+        .iter()
+        .map(|sample| u64::from(sample.unsigned_abs()))
+        .max()
+        .unwrap_or(0)
+        .min(FULL_SCALE);
+    let squares: u128 = samples
+        .iter()
+        .map(|sample| u128::from(sample.unsigned_abs()).pow(2))
+        .sum();
+    let count = u128::try_from(samples.len()).unwrap_or(u128::MAX);
+    let mean = u64::try_from(squares / count).unwrap_or(u64::MAX);
+    let rms = mean.isqrt().min(FULL_SCALE);
+    let percent = |value: u64| u8::try_from(value * 100 / FULL_SCALE).unwrap_or(100);
+    Levels {
+        peak_percent: percent(peak),
+        rms_percent: percent(rms),
+    }
 }
 
 /// The stdin handle of the currently recording listener, for the Ctrl-C handler.
@@ -46,23 +103,26 @@ fn cancel_handle() -> &'static Mutex<Option<Arc<Mutex<ChildStdin>>>> {
     CANCEL_HANDLE.get_or_init(|| Mutex::new(None))
 }
 
+/// Asks the listener that is recording right now to cancel. No-op when nothing records.
+///
+/// The listener answers `done`/cancelled and produces no audio, so the caller gets a clean
+/// [`Error::VoiceCancelled`]. Used by Ctrl-C and by the settings window's cancel button.
+pub fn cancel_current() {
+    if let Ok(handle) = cancel_handle().lock() {
+        if let Some(stdin) = handle.as_ref() {
+            if let Ok(mut stdin) = stdin.lock() {
+                let _ = writeln!(stdin, "cancel");
+                let _ = stdin.flush();
+            }
+        }
+    }
+}
+
 /// Ctrl-C cancels the recording instead of killing the process mid-frame. The listener
 /// still answers `done`, so the app exits with a clean `VoiceCancelled`.
 fn install_cancel_handler() -> Result<()> {
     static INSTALLED: OnceLock<bool> = OnceLock::new();
-    if *INSTALLED.get_or_init(|| {
-        ctrlc::set_handler(|| {
-            if let Ok(handle) = cancel_handle().lock() {
-                if let Some(stdin) = handle.as_ref() {
-                    if let Ok(mut stdin) = stdin.lock() {
-                        let _ = writeln!(stdin, "cancel");
-                        let _ = stdin.flush();
-                    }
-                }
-            }
-        })
-        .is_ok()
-    }) {
+    if *INSTALLED.get_or_init(|| ctrlc::set_handler(cancel_current).is_ok()) {
         Ok(())
     } else {
         Err(Error::VoiceUnavailable {
@@ -163,7 +223,8 @@ impl Listener {
         }
     }
 
-    fn record(&mut self) -> Result<Recording> {
+    /// Records one command; `on_event` sees every named listener event as it arrives.
+    fn record(&mut self, on_event: &mut dyn FnMut(&str)) -> Result<Recording> {
         self.send("start")?;
 
         let mut sample_rate: u32 = uropay_voice::SAMPLE_RATE;
@@ -193,6 +254,9 @@ impl Listener {
                     samples.extend_from_slice(&chunk);
                 }
                 Some(OwnedFrame::Event(value)) => {
+                    if let Some(name) = value.get("event").and_then(Value::as_str) {
+                        on_event(name);
+                    }
                     match value.get("event").and_then(Value::as_str) {
                         Some(event::ARMED) => {
                             sample_rate = value
@@ -262,23 +326,73 @@ fn resolved(args: &VoiceArgs, config: &Config) -> VoiceArgs {
     }
 }
 
-fn record_command(args: &VoiceArgs) -> Result<Recording> {
+fn record_command(args: &VoiceArgs, on_event: &mut dyn FnMut(&str)) -> Result<Recording> {
     install_cancel_handler()?;
     let mut listener = Listener::spawn(args)?;
     listener.await_event(event::ARMED)?;
     if let Ok(mut handle) = cancel_handle().lock() {
         *handle = Some(Arc::clone(&listener.stdin));
     }
-    listener.record()
+    listener.record(on_event)
+}
+
+fn listener_args(device: Option<&str>, list_devices: bool) -> VoiceArgs {
+    VoiceArgs {
+        list_devices,
+        device: device.map(ToOwned::to_owned),
+        model: uropay_intent::DEFAULT_MODEL.to_owned(),
+        record_only: false,
+        contacts: None,
+    }
+}
+
+/// Input device names, as the listener sees them. Records nothing.
+///
+/// # Errors
+///
+/// [`Error::VoiceUnavailable`] when the listener cannot run.
+pub fn list_devices() -> Result<Vec<String>> {
+    let mut listener = Listener::spawn(&listener_args(None, true))?;
+    let value = listener.await_event(event::DEVICES)?;
+    Ok(value
+        .get("names")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Records one bounded command through the listener, without Gemini. The microphone test.
+///
+/// # Errors
+///
+/// [`Error::VoiceNoSpeech`], [`Error::VoiceCancelled`], [`Error::VoiceUnavailable`].
+pub fn record(device: Option<&str>, on_event: &mut dyn FnMut(&str)) -> Result<Recording> {
+    record_command(&listener_args(device, false), on_event)
+}
+
+/// Sends one recording to Gemini and validates the answer strictly. Reads the Gemini key
+/// from the Keychain (Touch ID). Never plans, signs or sends.
+///
+/// # Errors
+///
+/// Keychain, Gemini and strict-intent errors.
+pub async fn understand(recording: &Recording, model: &str) -> Result<uropay_intent::Intent> {
+    let wav = Zeroizing::new(wav_16k_mono(&recording.samples, recording.sample_rate));
+    let key = MacKeychain::new().load(Item::GEMINI_KEY)?;
+    let client = uropay_intent::Client::new(key, model)?;
+    client.understand(&wav, "audio/wav").await
 }
 
 /// Reports the length of one command without Gemini and without a plan.
 fn record_only(args: &VoiceArgs) -> Result<()> {
-    let recording = record_command(args)?;
-    let ms = u64::try_from(recording.samples.len())
-        .unwrap_or(u64::MAX)
-        .saturating_mul(1_000)
-        / u64::from(recording.sample_rate.max(1));
+    let recording = record_command(args, &mut |_| {})?;
+    let ms = recording.duration_ms();
     println!(
         "Recorded {} ms at {} Hz{}.",
         ms,
@@ -312,14 +426,68 @@ pub async fn capture_intent(
         record_only: false,
         contacts: None,
     };
-    let duck = crate::sound::duck(config);
-    let recording = record_command(&args)?;
-    drop(duck);
+    capture_intent_reporting(config, &args, &mut |_| {}).await
+}
 
+/// [`capture_intent`] with listener progress reported to `on_event`, plus `"understanding"`
+/// once the audio goes to Gemini. Used by the settings window.
+///
+/// # Errors
+///
+/// As [`capture_intent`].
+pub async fn capture_intent_reporting(
+    config: &Config,
+    args: &VoiceArgs,
+    on_event: &mut dyn FnMut(&str),
+) -> Result<uropay_intent::Intent> {
+    let duck = crate::sound::duck(config);
+    let recording = record_command(args, on_event);
+    drop(duck);
+    let recording = recording?;
+
+    on_event(UNDERSTANDING);
+    understand(&recording, &args.model).await
+}
+
+/// Progress name reported after recording, while Gemini is working.
+pub const UNDERSTANDING: &str = "understanding";
+
+/// What the settings window shows after recognition: what was said and what it means.
+/// Each half fails on its own, so a failed transcript does not hide the intent.
+pub struct Recognition {
+    /// Verbatim text, from a separate Gemini request (ADR 0015). Display-only.
+    pub transcript: Result<uropay_intent::Transcript>,
+    /// The strictly validated intent, from the usual request.
+    pub intent: Result<uropay_intent::Intent>,
+}
+
+/// Recognition for the settings window: one command, then two independent Gemini requests
+/// in parallel — the transcript and the intent. One Keychain read (one Touch ID).
+/// Never plans, signs or sends.
+///
+/// # Errors
+///
+/// Recording and Keychain errors; Gemini errors are reported per half in [`Recognition`].
+pub async fn recognize(
+    config: &Config,
+    device: Option<&str>,
+    on_event: &mut dyn FnMut(&str),
+) -> Result<Recognition> {
+    let args = listener_args(device, false);
+    let duck = crate::sound::duck(config);
+    let recording = record_command(&args, on_event);
+    drop(duck);
+    let recording = recording?;
+
+    on_event(UNDERSTANDING);
     let wav = Zeroizing::new(wav_16k_mono(&recording.samples, recording.sample_rate));
     let key = MacKeychain::new().load(Item::GEMINI_KEY)?;
-    let client = uropay_intent::Client::new(key, model)?;
-    client.understand(&wav, "audio/wav").await
+    let client = uropay_intent::Client::new(key, &args.model)?;
+    let (transcript, intent) = tokio::join!(
+        client.transcribe(&wav, "audio/wav"),
+        client.understand(&wav, "audio/wav")
+    );
+    Ok(Recognition { transcript, intent })
 }
 
 /// Runs `uropay voice` (plan only; `--record-only`; `--list-devices`).
@@ -331,17 +499,8 @@ pub async fn capture_intent(
 /// and planning errors. Nothing here can sign or send.
 pub async fn run(config: &Config, args: &VoiceArgs) -> Result<()> {
     if args.list_devices {
-        let mut listener = Listener::spawn(args)?;
-        let value = listener.await_event(event::DEVICES)?;
-        let names = value
-            .get("names")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for name in names {
-            if let Some(name) = name.as_str() {
-                println!("{name}");
-            }
+        for name in list_devices()? {
+            println!("{name}");
         }
         return Ok(());
     }
@@ -364,6 +523,32 @@ pub async fn run(config: &Config, args: &VoiceArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+    use super::{levels_of, Levels};
+
+    #[test]
+    fn levels_are_integer_percent_of_full_scale() {
+        assert_eq!(
+            levels_of(&[]),
+            Levels {
+                peak_percent: 0,
+                rms_percent: 0
+            }
+        );
+        let full = levels_of(&[i16::MIN, i16::MAX, -32_767]);
+        assert_eq!(full.peak_percent, 100);
+        assert_eq!(full.rms_percent, 100);
+        // A square wave at half scale: peak and RMS are both 50 %.
+        let half = levels_of(&[16_384, -16_384, 16_384, -16_384]);
+        assert_eq!((half.peak_percent, half.rms_percent), (50, 50));
+        // Mostly silence with one click: loud peak, quiet RMS.
+        let mut click = vec![0i16; 99];
+        click.push(32_767);
+        let click = levels_of(&click);
+        assert_eq!(click.peak_percent, 100);
+        // isqrt(32767² / 100) = 3276 → 9.997 %, floored to 9: integers round down.
+        assert_eq!(click.rms_percent, 9);
+    }
 
     #[test]
     fn the_listener_is_a_separate_program_not_a_crate_import() {

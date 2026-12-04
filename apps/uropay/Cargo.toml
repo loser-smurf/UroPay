@@ -34,6 +34,14 @@ serde.workspace = true
 serde_json.workspace = true
 ctrlc = "3.4"
 
+# Menu-bar item and settings window (`uropay menubar`, ADR 0013). Versions pinned to the
+# workspace MSRV (1.85): eframe 0.38 needs 1.95. No `persistence` (egui memory, including
+# text-field state, would be written to disk) and no `accesskit` (the accessibility tree must
+# not carry what is typed into secret fields).
+eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+tray-icon = { version = "0.24", default-features = false }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
