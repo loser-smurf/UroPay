@@ -107,6 +107,8 @@ Wallet, voice and transactions are not wired up yet.
 | `slippage_bps` | `100` (1%) | `1..=500`; `0` отклоняется — такой свап ревертится |
 | `limits.per_payment_cents` | `1500` ($15) | `> 0` и `<= daily_cents` |
 | `limits.daily_cents` | `5000` ($50) | `>= per_payment_cents` |
+| `swap_limits.per_swap_cents` | `5000` ($50) | лимит одного обмена; `> 0` и `<= swap_limits.daily_cents` |
+| `swap_limits.daily_cents` | `20000` ($200) | дневной лимит обменов; свой учёт в `swap_limits.json` |
 | `rpc_url` | `null` → `https://ethereum-sepolia-rpc.publicnode.com` | только `https://` или loopback; креденшелы в URL отклоняются; без своего URL — публичный узел PublicNode (chain ID всё равно проверяется) |
 
 Файла нет — нормальный первый запуск: дефолты, файл не создаётся. Дефолты $15/$50 согласованы

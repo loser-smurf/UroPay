@@ -46,3 +46,4 @@
 | `0016-signed-app-bundle.md` | Подписанный `UroPay.app` (Apple Development + профиль) для data-protection keychain с Touch ID; `scripts/build_app.sh` |
 | `0017-wake-word-overlay.md` | Wake word «Уро» локально через Vosk (первое слово, без грамматики), плашка «Слушаю» с карточкой через `flow::Confirm`, ключ Gemini без Touch ID |
 | `0018-contact-names-to-gemini.md` | Имена контактов (без адресов, ≤256, отфильтрованы) уходят в Gemini, чтобы «виталику» находил «Vitalik Buterin»; адрес — только из локальной книги по точному имени |
+| `0019-swap-limits.md` | Отдельные лимиты для обменов: $50 за обмен, $200 в сутки, свой дневной учёт `swap_limits.json` |

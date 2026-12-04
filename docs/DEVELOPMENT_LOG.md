@@ -1657,3 +1657,28 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
 - Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 394 passed, 0 failed,
   8 ignored. Бандл пересобран.
 - **Не проверено:** живая отправка исправленной подписью — делает разработчик.
+
+### 2026-12-04 — отдельные лимиты для обменов (ADR 0019)
+
+- Разработчик: «на свапы добавь отдельный лимит». Обмен 0,01 ETH по цене пула Sepolia
+  (≈ $468) упирался в лимит платежа $15.
+- `Config::swap_limits` ($50 за обмен / $200 в сутки по умолчанию; в старых конфигах — по
+  умолчанию), `swap_limits.json` — свой дневной учёт, `SwapLimitExceeded[Daily]`; `flow` и
+  превью `intent` для обмена используют их; окно настроек и `settings --swap-cents /
+  --swap-daily-cents`.
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 396 passed, 0 failed,
+  8 ignored. Бандл пересобран. На Sepolia с ответом «no» на карточке: обмен 30 USDC → ETH —
+  карточка, «policy passed»; 0,01 ETH → USDC — «the swap is above the per-swap limit»;
+  перевод 20 USDC — «above the per-payment limit». Подписи не было.
+
+### 2026-12-05 — «unknown action» на команду без получателя
+
+- Разработчик: «переведи 50 долларов» → «the model's answer is not a supported intent: unknown
+  action». Модель ответила `unsupported` (получателя нет), а разбор не знал этого действия.
+- Новое действие модели `incomplete` с `missing: recipient | amount` (вариант схемы `anyOf`,
+  инструкция: не угадывать) → `Error::CommandIncomplete` («не сказано, кому перевести.
+  Например: …»). `unsupported` → `Error::CommandNotUnderstood` с примерами команд. Оба —
+  вид `Financial`; поля сверх положенных — по-прежнему отказ `Security`.
+- Проверки: fmt, clippy ok; `cargo test --workspace --no-fail-fast` — 397 passed, 0 failed,
+  8 ignored. Бандл пересобран.
+- **Не проверено:** живой ответ модели на ту же фразу.
