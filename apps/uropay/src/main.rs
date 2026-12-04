@@ -364,6 +364,10 @@ fn print_summary(config: &Config) {
         config.limits.per_payment, config.limits.daily
     );
     println!(
+        "Swap limits: per swap {} / per day {}",
+        config.swap_limits.per_payment, config.swap_limits.daily
+    );
+    println!(
         "RPC: {}",
         if config.rpc_url.is_some() {
             "configured"

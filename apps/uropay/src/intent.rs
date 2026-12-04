@@ -330,7 +330,7 @@ pub async fn run_intent(config: &Config, args: &IntentArgs, intent: Intent) -> R
                 max_fee_per_gas: fees.max_fee_per_gas,
                 max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
                 now_unix: now,
-                limits: config.limits,
+                limits: config.swap_limits,
             };
             let plan = plan_swap(action, sender, sender, &snapshot, &quote)?;
             let usd = usd_value(&network, swap.token_in, swap.amount_in).await?;

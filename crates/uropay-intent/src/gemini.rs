@@ -62,6 +62,9 @@ balance. Amounts are decimal strings like \"10\" or \"0.05\": convert number wor
 (\"десять\" = \"10\", \"полтора\" = \"1.5\", \"пять сотых\" = \"0.05\", \"ноль целых одна десятая\" = \
 \"0.1\"). Put a spoken person name in the nominative case (\"Виталику\" -> \"Виталик\"); \
 keep ENS names and addresses exactly as spoken. \
+If the speaker clearly asks for a transfer or a swap but does not say the recipient or the \
+amount, output {\"action\":\"incomplete\",\"missing\":\"recipient\"} or \
+{\"action\":\"incomplete\",\"missing\":\"amount\"}; never guess them. \
 If the command is unclear, unsupported or mentions anything else, output \
 {\"action\":\"unsupported\"}.";
 
@@ -759,6 +762,14 @@ fn schema() -> Value {
                 "type": "OBJECT",
                 "properties": {"action": {"type": "STRING", "enum": ["balance", "unsupported"]}},
                 "required": ["action"]
+            },
+            {
+                "type": "OBJECT",
+                "properties": {
+                    "action": {"type": "STRING", "enum": ["incomplete"]},
+                    "missing": {"type": "STRING", "enum": ["recipient", "amount"]}
+                },
+                "required": ["action", "missing"]
             }
         ]
     })
@@ -1157,6 +1168,7 @@ mod tests {
             ]
         );
         assert_eq!(fields(2), ["action"]);
+        assert_eq!(fields(3), ["action", "missing"]);
     }
 
     #[test]

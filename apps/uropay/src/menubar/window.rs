@@ -166,6 +166,8 @@ struct SettingsWindow {
 
     slippage: String,
     per_payment: String,
+    swap_per: String,
+    swap_daily: String,
     daily: String,
     locale: Locale,
     voice_responses: bool,
@@ -234,6 +236,8 @@ impl SettingsWindow {
             slippage: shown.slippage_bps.to_string(),
             per_payment: usd::format_cents(shown.limits.per_payment.as_cents()),
             daily: usd::format_cents(shown.limits.daily.as_cents()),
+            swap_per: usd::format_cents(shown.swap_limits.per_payment.as_cents()),
+            swap_daily: usd::format_cents(shown.swap_limits.daily.as_cents()),
             locale: shown.locale,
             voice_responses: shown.voice_responses,
             sound_ducking: shown.sound_ducking,
@@ -546,9 +550,11 @@ impl SettingsWindow {
             self.settings_notice = Notice::error(labels.bad_slippage);
             return;
         };
-        let (Some(per_payment), Some(daily)) = (
+        let (Some(per_payment), Some(daily), Some(swap_per), Some(swap_daily)) = (
             usd::parse_cents(&self.per_payment),
             usd::parse_cents(&self.daily),
+            usd::parse_cents(&self.swap_per),
+            usd::parse_cents(&self.swap_daily),
         ) else {
             self.settings_notice = Notice::error(labels.bad_amount);
             return;
@@ -565,6 +571,8 @@ impl SettingsWindow {
         next.slippage_bps = slippage;
         next.limits.per_payment = UsdCents::from_cents(per_payment);
         next.limits.daily = UsdCents::from_cents(daily);
+        next.swap_limits.per_payment = UsdCents::from_cents(swap_per);
+        next.swap_limits.daily = UsdCents::from_cents(swap_daily);
         next.locale = self.locale;
         next.voice_responses = self.voice_responses;
         next.sound_ducking = self.sound_ducking;
@@ -754,6 +762,14 @@ impl SettingsWindow {
 
                 ui.label(l.daily);
                 ui.add(egui::TextEdit::singleline(&mut self.daily).desired_width(90.0));
+                ui.end_row();
+
+                ui.label(l.swap_per);
+                ui.add(egui::TextEdit::singleline(&mut self.swap_per).desired_width(90.0));
+                ui.end_row();
+
+                ui.label(l.swap_daily);
+                ui.add(egui::TextEdit::singleline(&mut self.swap_daily).desired_width(90.0));
                 ui.end_row();
 
                 ui.label(l.gemini_model);

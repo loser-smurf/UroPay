@@ -23,8 +23,12 @@ use uropay_core::config::default_data_dir;
 use uropay_core::secure_fs;
 use uropay_core::{Error, Result, UsdCents};
 
-/// File name of the persisted daily state.
+/// File name of the persisted daily state of payments.
 pub const LIMITS_FILE: &str = "limits.json";
+
+/// File name of the persisted daily state of swaps: the same format, its own count, so
+/// swaps and payments do not use up each other's daily limit.
+pub const SWAP_LIMITS_FILE: &str = "swap_limits.json";
 
 /// Wire version of the file.
 pub const LIMITS_VERSION: u32 = 1;

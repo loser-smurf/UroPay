@@ -216,6 +216,12 @@ pub struct SettingsArgs {
     /// Set the daily limit in whole US cents.
     #[arg(long)]
     pub daily_cents: Option<u64>,
+    /// Set the limit for one swap in whole US cents.
+    #[arg(long)]
+    pub swap_cents: Option<u64>,
+    /// Set the daily swap limit in whole US cents.
+    #[arg(long)]
+    pub swap_daily_cents: Option<u64>,
     /// Set the interface language: `en` or `ru`.
     #[arg(long)]
     pub locale: Option<String>,

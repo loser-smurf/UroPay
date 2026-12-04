@@ -132,10 +132,26 @@ impl Intent {
             "transfer" => parse_transfer(&map),
             "swap" => parse_swap(&map),
             "balance" => parse_balance(&map),
+            "unsupported" => {
+                expect_keys(&map, &["action"], &["action"])?;
+                Err(Error::CommandNotUnderstood)
+            }
+            "incomplete" => parse_incomplete(&map),
             "portfolio" => Err(invalid("`portfolio` is not supported yet; say `balance`")),
             _ => Err(invalid("unknown action")),
         }
     }
+}
+
+/// A transfer or swap the speaker did not finish: say what is missing, never guess it.
+fn parse_incomplete(map: &Map<String, Value>) -> Result<Intent> {
+    expect_keys(map, &["action", "missing"], &["action", "missing"])?;
+    let missing = match string_field(map, "missing")? {
+        "recipient" => "recipient",
+        "amount" => "amount",
+        _ => return Err(invalid("`missing` is not recipient or amount")),
+    };
+    Err(Error::CommandIncomplete { missing })
 }
 
 fn parse_balance(map: &Map<String, Value>) -> Result<Intent> {
@@ -440,6 +456,35 @@ mod tests {
             r#"{"action":"balance","recipient":"Мария"}"#,
             r#"{"action":"balance","token":"USDC"}"#,
             r#"{"action":"balance","amount":"1"}"#,
+        ] {
+            assert_eq!(
+                Intent::from_model_json(raw).unwrap_err().kind(),
+                ErrorKind::Security,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unfinished_or_unsupported_command_says_what_to_say() {
+        assert!(matches!(
+            Intent::from_model_json(r#"{"action":"unsupported"}"#),
+            Err(Error::CommandNotUnderstood)
+        ));
+        assert!(matches!(
+            Intent::from_model_json(r#"{"action":"incomplete","missing":"recipient"}"#),
+            Err(Error::CommandIncomplete {
+                missing: "recipient"
+            })
+        ));
+        assert!(matches!(
+            Intent::from_model_json(r#"{"action":"incomplete","missing":"amount"}"#),
+            Err(Error::CommandIncomplete { missing: "amount" })
+        ));
+        for raw in [
+            r#"{"action":"incomplete","missing":"password"}"#,
+            r#"{"action":"incomplete"}"#,
+            r#"{"action":"incomplete","missing":"recipient","amount":"5"}"#,
         ] {
             assert_eq!(
                 Intent::from_model_json(raw).unwrap_err().kind(),

@@ -266,6 +266,14 @@ pub enum Error {
     #[error("the daily limit is reached; reserved amounts count towards it")]
     LimitExceededDaily,
 
+    /// The swap is above the limit for one swap.
+    #[error("the swap is above the per-swap limit")]
+    SwapLimitExceeded,
+
+    /// The swap would exceed the daily swap limit, including reserved amounts.
+    #[error("the daily swap limit is reached; reserved amounts count towards it")]
+    SwapLimitExceededDaily,
+
     /// The balance changed between planning and signing.
     #[error("the balance changed; build a new plan")]
     BalanceChanged,
@@ -433,6 +441,19 @@ pub enum Error {
     IntentInvalid {
         /// What is wrong, as a fixed phrase.
         reason: &'static str,
+    },
+
+    /// The command is none of: a transfer, a swap, the balance.
+    #[error(
+        "the command was not understood; say, for example, \"send Vitalik 10 dollars\", \"swap 10 USDC for ETH\" or \"show my balance\""
+    )]
+    CommandNotUnderstood,
+
+    /// A transfer or a swap without the recipient or the amount. Nothing is guessed.
+    #[error("the command has no {missing}; say, for example, \"send Vitalik 10 dollars\"")]
+    CommandIncomplete {
+        /// `recipient` or `amount`.
+        missing: &'static str,
     },
 
     /// No contact with that name exists locally.
@@ -706,6 +727,8 @@ impl Error {
             Self::UnsupportedFeeTier { fee } => format!("неподдерживаемый fee tier {fee}"),
             Self::LimitExceededPayment => "платёж превышает лимит на операцию".to_owned(),
             Self::LimitExceededDaily => "платёж превышает дневной лимит".to_owned(),
+            Self::SwapLimitExceeded => "обмен превышает лимит на один обмен".to_owned(),
+            Self::SwapLimitExceededDaily => "обмен превышает дневной лимит обменов".to_owned(),
             Self::BalanceChanged => "баланс изменился с момента плана".to_owned(),
             Self::ValueBelowCent => "стоимость ниже одного цента".to_owned(),
             Self::ReceiptReverted => "транзакция отменена сетью (revert)".to_owned(),
@@ -751,6 +774,16 @@ impl Error {
             Self::VoiceUnavailable { reason } => format!("голосовой ввод недоступен: {reason}"),
             Self::VoiceDeviceNotFound => "микрофон с таким именем не найден".to_owned(),
             Self::IntentInvalid { reason } => format!("команда не распознана: {reason}"),
+            Self::CommandNotUnderstood => "не понял команду. Например: «переведи Виталику 10 \
+                долларов», «обменяй 10 USDC на эфир», «покажи баланс»"
+                .to_owned(),
+            Self::CommandIncomplete { missing } => match *missing {
+                "recipient" => {
+                    "не сказано, кому перевести. Например: «переведи Виталику 10 долларов»"
+                        .to_owned()
+                }
+                _ => "не сказана сумма. Например: «переведи Виталику 10 долларов»".to_owned(),
+            },
             Self::ContactNotFound => "контакт с таким именем не найден".to_owned(),
             Self::ContactAmbiguous { count } => {
                 format!("имя совпадает с {count} контактами; выберите один")
@@ -887,6 +920,10 @@ impl Error {
             | Self::UnsupportedFeeTier { .. }
             | Self::LimitExceededPayment
             | Self::LimitExceededDaily
+            | Self::CommandNotUnderstood
+            | Self::CommandIncomplete { .. }
+            | Self::SwapLimitExceeded
+            | Self::SwapLimitExceededDaily
             | Self::BalanceChanged
             | Self::ValueBelowCent
             | Self::VoiceNoSpeech
@@ -1003,6 +1040,11 @@ mod tests {
         let cases = [
             Error::InvalidAddress,
             Error::LimitExceededDaily,
+            Error::CommandNotUnderstood,
+            Error::CommandIncomplete {
+                missing: "recipient",
+            },
+            Error::CommandIncomplete { missing: "amount" },
             Error::RpcUnavailable,
             Error::VoiceNoSpeech,
             Error::ContactNotFound,
@@ -1040,6 +1082,8 @@ mod tests {
         for error in [
             Error::LimitExceededPayment,
             Error::LimitExceededDaily,
+            Error::SwapLimitExceeded,
+            Error::SwapLimitExceededDaily,
             Error::BalanceChanged,
             Error::ValueBelowCent,
             Error::ReceiptReverted,

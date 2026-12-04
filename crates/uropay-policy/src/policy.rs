@@ -119,7 +119,8 @@ impl Policy {
     /// - [`Error::ContractNotAllowed`] for a call target outside the allowlist;
     /// - [`Error::ZeroAmount`] / [`Error::ValueBelowCent`] for spends limits cannot see;
     /// - [`Error::NotEnoughForGas`] / [`Error::NotEnoughFunds`] for balances;
-    /// - [`Error::LimitExceededPayment`] / [`Error::LimitExceededDaily`] for limits;
+    /// - [`Error::LimitExceededPayment`] / [`Error::LimitExceededDaily`] for payment limits,
+    ///   [`Error::SwapLimitExceeded`] / [`Error::SwapLimitExceededDaily`] for a swap;
     /// - [`Error::StateInvalid`] if `day` is not today's state;
     /// - [`Error::Overflow`] if a sum does not fit in 256 bits.
     pub fn evaluate(&self, facts: &PolicyFacts, day: DayState) -> Result<()> {
@@ -172,17 +173,22 @@ impl Policy {
             return Err(Error::ValueBelowCent);
         }
 
+        // A swap is checked against the swap limits the caller passed in, and says so.
+        let (over_one, over_day) = match facts.kind {
+            Kind::Transfer => (Error::LimitExceededPayment, Error::LimitExceededDaily),
+            Kind::Swap => (Error::SwapLimitExceeded, Error::SwapLimitExceededDaily),
+        };
         if facts.usd_value > self.limits.per_payment {
-            return Err(Error::LimitExceededPayment);
+            return Err(over_one);
         }
 
         let used = day.spent.checked_add(day.reserved)?;
         let available = match self.limits.daily.checked_sub(used) {
             Ok(available) => available,
-            Err(_) => return Err(Error::LimitExceededDaily),
+            Err(_) => return Err(over_day),
         };
         if facts.usd_value > available {
-            return Err(Error::LimitExceededDaily);
+            return Err(over_day);
         }
 
         Ok(())
@@ -282,6 +288,32 @@ mod tests {
         assert!(matches!(
             policy().evaluate(&facts, day()),
             Err(Error::LimitExceededPayment)
+        ));
+    }
+
+    #[test]
+    fn a_swap_is_held_to_the_swap_limits_and_says_so() {
+        let swap_policy = Policy::new(Limits::swap_default());
+        let mut facts = facts();
+        facts.kind = Kind::Swap;
+        facts.call_targets = vec![ALLOWED_CONTRACTS[2]];
+
+        // $40: above the payment limit, within the default swap limit.
+        facts.usd_value = usd(4_000);
+        assert!(swap_policy.evaluate(&facts, day()).is_ok());
+
+        facts.usd_value = usd(5_001);
+        assert!(matches!(
+            swap_policy.evaluate(&facts, day()),
+            Err(Error::SwapLimitExceeded)
+        ));
+
+        let mut busy = day();
+        busy.spent = usd(18_000);
+        facts.usd_value = usd(2_500);
+        assert!(matches!(
+            swap_policy.evaluate(&facts, busy),
+            Err(Error::SwapLimitExceededDaily)
         ));
     }
 

@@ -36,7 +36,7 @@ use uropay_core::{
 use uropay_policy::usd::{eth_cents, usdc_cents};
 use uropay_policy::{
     Journal, Kind, LimitsStore, OperationRecord, OperationStatus, Policy, PolicyFacts,
-    JOURNAL_FILE, LIMITS_FILE,
+    JOURNAL_FILE, LIMITS_FILE, SWAP_LIMITS_FILE,
 };
 use uropay_signer::macos::MacKeychain;
 use uropay_signer::{wallet, SignedTx, StateFile, UnsignedTx};
@@ -594,13 +594,14 @@ pub async fn send_swap_confirmed_by(
         max_fee_per_gas: fees.max_fee_per_gas,
         max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
         now_unix: now,
-        limits: config.limits,
+        limits: config.swap_limits,
     };
     let plan = plan_swap(action, sender, sender, &snapshot, &quote)?;
     let usd = usd_value(&network, token_in, amount_in).await?;
 
-    let limits = LimitsStore::at(data_dir.join(LIMITS_FILE));
-    let policy = Policy::new(config.limits);
+    // Swaps have their own limits and their own daily count.
+    let limits = LimitsStore::at(data_dir.join(SWAP_LIMITS_FILE));
+    let policy = Policy::new(config.swap_limits);
     policy.evaluate(&swap_facts(&plan, &holdings, usd), limits.load(now)?)?;
 
     let simulation = simulate(&network, &plan).await?;
@@ -630,7 +631,7 @@ pub async fn send_swap_confirmed_by(
         return Err(Error::PlanReplayed);
     }
 
-    limits.reserve(now_unix(), usd, config.limits.daily)?;
+    limits.reserve(now_unix(), usd, config.swap_limits.daily)?;
 
     journal.upsert(record(approve_id, Kind::Swap, plan.nonce(), now))?;
     journal.upsert(record(swap_id, Kind::Swap, plan.nonce(), now))?;

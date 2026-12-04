@@ -43,6 +43,13 @@ pub const DEFAULT_PER_PAYMENT_CENTS: u64 = 1_500;
 /// Default daily limit: $50.00.
 pub const DEFAULT_DAILY_CENTS: u64 = 5_000;
 
+/// Default limit for one swap, in cents ($50). Swaps have their own limits: a swap keeps
+/// the value in the wallet, a payment sends it away.
+pub const DEFAULT_SWAP_PER_CENTS: u64 = 5_000;
+
+/// Default daily limit for swaps, in cents ($200).
+pub const DEFAULT_SWAP_DAILY_CENTS: u64 = 20_000;
+
 /// Interface language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,6 +79,31 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// The default swap limits: [`DEFAULT_SWAP_PER_CENTS`] per swap,
+    /// [`DEFAULT_SWAP_DAILY_CENTS`] per day.
+    #[must_use]
+    pub const fn swap_default() -> Self {
+        Self {
+            per_payment: UsdCents::from_cents(DEFAULT_SWAP_PER_CENTS),
+            daily: UsdCents::from_cents(DEFAULT_SWAP_DAILY_CENTS),
+        }
+    }
+
+    fn validate(self) -> Result<()> {
+        if self.per_payment == UsdCents::ZERO {
+            return Err(Error::ZeroAmount);
+        }
+        if self.daily < self.per_payment {
+            return Err(Error::LimitsInverted {
+                per_payment_cents: self.per_payment.as_cents(),
+                daily_cents: self.daily.as_cents(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Application settings.
 ///
 /// Deliberately free of secrets: if a field would hold a key or a URL with a key in
@@ -84,8 +116,11 @@ pub struct Config {
     pub locale: Locale,
     /// Slippage tolerance in basis points, `1..=MAX_SLIPPAGE_BPS`.
     pub slippage_bps: u16,
-    /// Spending limits.
+    /// Spending limits for payments (transfers).
     pub limits: Limits,
+    /// Separate limits for swaps: `per_payment` is the limit for one swap. Swaps keep their
+    /// own daily count (`swap_limits.json`), apart from payments.
+    pub swap_limits: Limits,
     /// The user's RPC endpoint. `None` means [`DEFAULT_RPC_URL`].
     pub rpc_url: Option<String>,
     /// Preferred microphone name (case-insensitive substring). `None` means the default.
@@ -105,6 +140,7 @@ impl Default for Config {
             locale: Locale::default(),
             slippage_bps: DEFAULT_SLIPPAGE_BPS,
             limits: Limits::default(),
+            swap_limits: Limits::swap_default(),
             rpc_url: None,
             voice_device: None,
             voice_responses: true,
@@ -172,15 +208,8 @@ impl Config {
                 max_bps: MAX_SLIPPAGE_BPS,
             });
         }
-        if self.limits.per_payment == UsdCents::ZERO {
-            return Err(Error::ZeroAmount);
-        }
-        if self.limits.daily < self.limits.per_payment {
-            return Err(Error::LimitsInverted {
-                per_payment_cents: self.limits.per_payment.as_cents(),
-                daily_cents: self.limits.daily.as_cents(),
-            });
-        }
+        self.limits.validate()?;
+        self.swap_limits.validate()?;
         if let Some(url) = self.rpc_url.as_deref() {
             validate_rpc_url(url)?;
         }
@@ -327,6 +356,7 @@ struct WireConfig {
     locale: Locale,
     slippage_bps: u16,
     limits: WireLimits,
+    swap_limits: WireSwapLimits,
     rpc_url: Option<String>,
     voice_device: Option<String>,
     voice_responses: bool,
@@ -353,6 +383,29 @@ impl Default for WireLimits {
     }
 }
 
+/// Swap limits on disk; absent in older files, which then get the defaults.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WireSwapLimits {
+    per_swap_cents: u64,
+    daily_cents: u64,
+}
+
+impl Default for WireSwapLimits {
+    fn default() -> Self {
+        Self::from(&Limits::swap_default())
+    }
+}
+
+impl From<&Limits> for WireSwapLimits {
+    fn from(limits: &Limits) -> Self {
+        Self {
+            per_swap_cents: limits.per_payment.as_cents(),
+            daily_cents: limits.daily.as_cents(),
+        }
+    }
+}
+
 impl From<&Config> for WireConfig {
     fn from(config: &Config) -> Self {
         Self {
@@ -361,6 +414,7 @@ impl From<&Config> for WireConfig {
             locale: config.locale,
             slippage_bps: config.slippage_bps,
             limits: WireLimits::from(&config.limits),
+            swap_limits: WireSwapLimits::from(&config.swap_limits),
             rpc_url: config.rpc_url.clone(),
             voice_device: config.voice_device.clone(),
             voice_responses: config.voice_responses,
@@ -397,6 +451,10 @@ impl TryFrom<WireConfig> for Config {
             limits: Limits {
                 per_payment: UsdCents::from_cents(wire.limits.per_payment_cents),
                 daily: UsdCents::from_cents(wire.limits.daily_cents),
+            },
+            swap_limits: Limits {
+                per_payment: UsdCents::from_cents(wire.swap_limits.per_swap_cents),
+                daily: UsdCents::from_cents(wire.swap_limits.daily_cents),
             },
             rpc_url: wire.rpc_url,
             voice_device: wire.voice_device,
@@ -608,6 +666,43 @@ mod tests {
         assert!(matches!(
             Config::load(&path),
             Err(Error::UnsupportedNetwork { chain_id: 1 })
+        ));
+    }
+
+    #[test]
+    fn swap_limits_are_separate_round_trip_and_default_for_older_files() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = temp_config(&dir);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+
+        // A file written before swap limits existed.
+        std::fs::write(
+            &path,
+            r#"{ "version": 1, "chain_id": 11155111, "limits": { "per_payment_cents": 1500, "daily_cents": 5000 } }"#,
+        )
+        .expect("write");
+        let config = Config::load(&path).expect("older file");
+        assert_eq!(config.swap_limits, Limits::swap_default());
+        assert_eq!(config.limits, Limits::default());
+
+        let mut config = Config {
+            swap_limits: Limits {
+                per_payment: UsdCents::from_cents(50_000),
+                daily: UsdCents::from_cents(100_000),
+            },
+            ..Config::default()
+        };
+        config.save(&path).expect("save");
+        assert_eq!(
+            Config::load(&path).expect("load").swap_limits,
+            config.swap_limits
+        );
+        assert_eq!(Config::load(&path).expect("load").limits, Limits::default());
+
+        config.swap_limits.daily = UsdCents::from_cents(1);
+        assert!(matches!(
+            config.validate(),
+            Err(Error::LimitsInverted { .. })
         ));
     }
 

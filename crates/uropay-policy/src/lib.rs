@@ -16,6 +16,8 @@ pub mod policy;
 pub mod usd;
 
 pub use journal::{Journal, OperationRecord, OperationStatus, JOURNAL_FILE, JOURNAL_VERSION};
-pub use limits::{day_of, DayState, LimitsStore, LIMITS_FILE, LIMITS_VERSION, SECONDS_PER_DAY};
+pub use limits::{
+    day_of, DayState, LimitsStore, LIMITS_FILE, LIMITS_VERSION, SECONDS_PER_DAY, SWAP_LIMITS_FILE,
+};
 pub use policy::{Kind, Policy, PolicyFacts};
 pub use usd::{eth_cents, usdc_cents};

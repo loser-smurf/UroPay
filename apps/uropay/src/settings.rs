@@ -46,6 +46,14 @@ pub fn run(_config: &Config, args: &SettingsArgs) -> Result<()> {
         config.limits.daily = UsdCents::from_cents(cents);
         changed = true;
     }
+    if let Some(cents) = args.swap_cents {
+        config.swap_limits.per_payment = UsdCents::from_cents(cents);
+        changed = true;
+    }
+    if let Some(cents) = args.swap_daily_cents {
+        config.swap_limits.daily = UsdCents::from_cents(cents);
+        changed = true;
+    }
     if let Some(locale) = &args.locale {
         config.locale = parse_locale(locale)?;
         changed = true;
@@ -145,10 +153,18 @@ fn print_settings(config: &Config) {
             "Лимиты:    за платёж {} / в сутки {}",
             config.limits.per_payment, config.limits.daily
         );
+        println!(
+            "Обмены:    за обмен {} / в сутки {}",
+            config.swap_limits.per_payment, config.swap_limits.daily
+        );
     } else {
         println!(
             "Limits:    per payment {} / per day {}",
             config.limits.per_payment, config.limits.daily
+        );
+        println!(
+            "Swaps:     per swap {} / per day {}",
+            config.swap_limits.per_payment, config.swap_limits.daily
         );
     }
     // Never the endpoint itself: it may carry a key in the path.

@@ -139,6 +139,7 @@ mod tests {
             locale: Locale::En,
             slippage_bps: 100,
             limits: Limits::default(),
+            swap_limits: Limits::swap_default(),
             rpc_url: None,
             voice_device: None,
             voice_responses: true,

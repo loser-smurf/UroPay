@@ -137,6 +137,8 @@ pub struct Labels {
     pub ov_needs_rpc: &'static str,
     pub ov_rpc_hint: &'static str,
     pub rpc_default: &'static str,
+    pub swap_per: &'static str,
+    pub swap_daily: &'static str,
 }
 
 const EN: Labels = Labels {
@@ -275,6 +277,8 @@ const EN: Labels = Labels {
     ov_needs_rpc: "Sepolia RPC needed",
     ov_rpc_hint: "Settings and keys… → Settings → Sepolia RPC URL (https://…).",
     rpc_default: "default (PublicNode)",
+    swap_per: "Per swap, $",
+    swap_daily: "Swaps per day, $",
 };
 
 const RU: Labels = Labels {
@@ -413,6 +417,8 @@ const RU: Labels = Labels {
     ov_needs_rpc: "Нужен RPC-узел Sepolia",
     ov_rpc_hint: "«Настройки и ключи…» → «Настройки» → RPC-URL Sepolia (https://…).",
     rpc_default: "по умолчанию (PublicNode)",
+    swap_per: "За обмен, $",
+    swap_daily: "Обмены в сутки, $",
 };
 
 /// Labels for the locale.
