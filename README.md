@@ -127,6 +127,7 @@ Wallet, voice and transactions are not wired up yet.
 ./scripts/run.sh              # значок в строке меню; ключи и микрофон — «Настройки и ключи…»
 ./scripts/run.sh app          # голосовой агент в терминале: карточка → yes → Touch ID → отправка
 NO_BUILD=1 ./scripts/run.sh   # перезапуск без пересборки
+./scripts/eval_intent.sh      # проверка понимания: 33 фразы голосом Milena → Gemini → разбор (без плана и подписи)
 ```
 
 ### Голосовой вызов «Уро»
