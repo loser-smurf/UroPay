@@ -374,7 +374,7 @@ fn print_summary(config: &Config) {
         if config.rpc_url.is_some() {
             "configured"
         } else {
-            "not configured"
+            "default (PublicNode, public Sepolia node)"
         }
     );
     println!(

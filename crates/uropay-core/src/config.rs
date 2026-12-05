@@ -357,6 +357,31 @@ pub fn validate_rpc_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `url` is a block explorer rather than a JSON-RPC node: `sepolia.etherscan.io`
+/// answers every request with a web page. Checked when the URL is set, so a file already
+/// holding one still loads and the error says what is wrong.
+#[must_use]
+pub fn rpc_url_is_explorer(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest
+        .split(['/', ':', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    const EXPLORERS: [&str; 4] = [
+        "etherscan.io",
+        "blockscout.com",
+        "routescan.io",
+        "otterscan.io",
+    ];
+    EXPLORERS
+        .iter()
+        .any(|explorer| host == *explorer || host.ends_with(&format!(".{explorer}")))
+}
+
 // ---------------------------------------------------------------------------
 // Wire format
 //
@@ -846,6 +871,17 @@ mod tests {
         assert_eq!(config.rpc_endpoint(), super::DEFAULT_RPC_URL);
         config.rpc_url = Some("https://rpc.example.org/sepolia".to_owned());
         assert_eq!(config.rpc_endpoint(), "https://rpc.example.org/sepolia");
+    }
+
+    #[test]
+    fn block_explorers_are_not_rpc_nodes() {
+        use super::rpc_url_is_explorer;
+        assert!(rpc_url_is_explorer("https://sepolia.etherscan.io"));
+        assert!(rpc_url_is_explorer("https://Sepolia.Etherscan.io/tx/0x1"));
+        assert!(rpc_url_is_explorer("https://eth-sepolia.blockscout.com/"));
+        assert!(!rpc_url_is_explorer(super::DEFAULT_RPC_URL));
+        assert!(!rpc_url_is_explorer("https://rpc.example.org/sepolia"));
+        assert!(!rpc_url_is_explorer("https://notetherscan.io"));
     }
 
     #[test]

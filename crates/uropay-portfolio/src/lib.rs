@@ -268,11 +268,11 @@ pub fn view(store: &CacheStore, now_unix: u64) -> Result<View> {
 ///
 /// # Errors
 ///
-/// [`Error::RpcNotConfigured`] when the configuration has no endpoint, plus every error of
-/// [`ChainClient::connect`] and `holdings`.
+/// Every error of [`ChainClient::connect`] and `holdings`. Without the user's endpoint the
+/// default public Sepolia node is used, as for every other chain read; `connect` still
+/// checks chain ID `11155111`.
 pub async fn fetch(config: &Config, address: Address) -> Result<Snapshot> {
-    let endpoint = config.rpc_url.as_deref().ok_or(Error::RpcNotConfigured)?;
-    let client = ChainClient::connect(endpoint).await?;
+    let client = ChainClient::connect(config.rpc_endpoint()).await?;
     let holdings = client.holdings(address).await?;
     Ok(Snapshot::from_holdings(address, &holdings, now_unix()))
 }

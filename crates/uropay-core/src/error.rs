@@ -534,6 +534,13 @@ pub enum Error {
     )]
     InvalidRpcUrl,
 
+    /// The RPC URL answers with a web page (HTML), not JSON-RPC: a block explorer such as
+    /// sepolia.etherscan.io or a website, not a node.
+    #[error(
+        "the RPC URL is a web page, not a JSON-RPC node (a block explorer such as sepolia.etherscan.io?): set a Sepolia node URL, or clear it to use the default node"
+    )]
+    RpcNotJsonRpc,
+
     /// The configuration file could not be read.
     #[error("cannot read configuration at {path}: {source}")]
     ConfigRead {
@@ -830,6 +837,7 @@ impl Error {
                 format!("версия конфигурации {found} не поддерживается; нужна {supported}")
             }
             Self::InvalidRpcUrl => "неверный RPC URL: нужен https без учётных данных".to_owned(),
+            Self::RpcNotJsonRpc => "адрес RPC — веб-страница, а не узел JSON-RPC (обозреватель блоков вроде sepolia.etherscan.io?): укажите адрес узла Sepolia или очистите поле — будет узел по умолчанию".to_owned(),
             Self::ConfigRead { path, source } => {
                 format!(
                     "не удалось прочитать конфигурацию {}: {source}",
@@ -993,6 +1001,7 @@ impl Error {
             | Self::ConfigPathInvalid
             | Self::UnsupportedConfigVersion { .. }
             | Self::InvalidRpcUrl
+            | Self::RpcNotJsonRpc
             | Self::ConfigRead { .. }
             | Self::ConfigParse { .. }
             | Self::ConfigEncode { .. }

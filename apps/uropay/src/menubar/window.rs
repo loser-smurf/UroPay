@@ -800,6 +800,12 @@ impl SettingsWindow {
         if !clear && url.is_empty() {
             return;
         }
+        // sepolia.etherscan.io and the like answer with a web page, never JSON-RPC.
+        if !clear && uropay_core::config::rpc_url_is_explorer(&url) {
+            self.network_notice =
+                Notice::error(uropay_core::Error::RpcNotJsonRpc.localized(self.locale()));
+            return;
+        }
         let saved = self.save_now(|next| {
             next.rpc_url = (!clear).then_some(url);
         });

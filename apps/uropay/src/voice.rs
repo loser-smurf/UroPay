@@ -791,42 +791,49 @@ pub(crate) async fn understand_checked(
 
 /// Asks Gemini about one command and checks the answer against the local readings.
 ///
-/// Every command with a recording goes to Gemini with that recording (ADR 0036): the text
-/// heard on this Mac is a guess, the recording is what was said. Only when that question
-/// fails outright (network, quota) is the text alone asked, so the command is not lost.
-/// Returns the checked intent and the model's JSON of the answer used.
+/// With a recording, one question: the text heard on the Mac, Apple's and Vosk's readings and
+/// the recording itself (ADR 0036, 0039). One request is faster and spends half the quota of
+/// a separate transcription (ADR 0038, withdrawn). If it fails, the text alone. Returns the
+/// checked intent and the model's JSON of the answer used.
 pub(crate) async fn ask_gemini(
     client: &uropay_intent::Client,
     heard: &LocalText,
     local: &uropay_intent::Transcript,
     names: &[String],
 ) -> (Result<uropay_intent::Intent>, Option<String>) {
-    let checked = |answer: Result<uropay_intent::Understood>| match answer {
-        Ok(understood) => {
-            // «свапни эфир на 5 долларов» answered as selling 5 ETH: the dollars said are
-            // what is paid (ADR 0034).
-            let intent =
-                match understood.intent {
-                    Ok(intent) => Ok(uropay_intent::swap_paid_in_dollars(&intent, local.as_str())
-                        .unwrap_or(intent)),
-                    // «swap 1 dollar» called incomplete: with only two tokens the unit after
-                    // the one number names the direction (ADR 0035). Checked like any answer.
-                    Err(Error::CommandIncomplete { missing }) => {
-                        uropay_intent::plain_swap(local.as_str())
-                            .ok_or(Error::CommandIncomplete { missing })
-                    }
-                    Err(error) => Err(error),
-                };
-            (
-                heard.check(cross_check(intent, Some(local))),
-                Some(understood.json),
-            )
-        }
-        Err(error) => (Err(error), None),
+    // `said`: the best text of the command, which the answer is read against.
+    let checked = |answer: Result<uropay_intent::Understood>, said: &uropay_intent::Transcript| {
+        let understood = match answer {
+            Ok(understood) => understood,
+            Err(error) => return (Err(error), None),
+        };
+        // «свапни эфир на 5 долларов» answered as selling 5 ETH: the dollars said are what
+        // is paid (ADR 0034).
+        let intent = match understood.intent {
+            Ok(intent) => {
+                Ok(uropay_intent::swap_paid_in_dollars(&intent, said.as_str()).unwrap_or(intent))
+            }
+            // «swap 1 dollar» called incomplete: with only two tokens the unit after the one
+            // number names the direction (ADR 0035). Checked like any answer.
+            Err(Error::CommandIncomplete { missing }) => {
+                uropay_intent::plain_swap(said.as_str()).ok_or(Error::CommandIncomplete { missing })
+            }
+            Err(error) => Err(error),
+        };
+        // With the recording the answer is Gemini's to make (ADR 0037): only a purchase
+        // without the paid amount and a number tied to the other token are refused here.
+        let intent = if heard.audio.is_some() {
+            intent
+                .and_then(|intent| require_paid_side(intent, said))
+                .and_then(|intent| require_amount_unit(intent, said.as_str(), None))
+        } else {
+            cross_check(intent, Some(said))
+        };
+        (heard.check(intent), Some(understood.json))
     };
     let started = std::time::Instant::now();
     let Some(audio) = heard.audio.as_deref() else {
-        let answer = checked(client.understand_text(local, names).await);
+        let answer = checked(client.understand_text(local, names).await, local);
         tracing::info!(ms = started.elapsed().as_millis(), "Gemini answered (text)");
         return answer;
     };
@@ -839,7 +846,7 @@ pub(crate) async fn ask_gemini(
         "Gemini answered (recording)"
     );
     match answer {
-        Ok(understood) => checked(Ok(understood)),
+        Ok(understood) => checked(Ok(understood), local),
         // The recording's question failed outright: the text alone, checked as always.
         Err(error) => {
             tracing::warn!(%error, "Gemini with the recording failed; asking with the text");
@@ -848,6 +855,7 @@ pub(crate) async fn ask_gemini(
                 client
                     .understand_speech(local, second.as_ref(), None, names)
                     .await,
+                local,
             );
             tracing::info!(ms = started.elapsed().as_millis(), "Gemini answered (text)");
             answer
@@ -884,6 +892,13 @@ impl LocalText {
     /// Refuses an amount this reading does not support ([`Error::AmountUnverified`]), or one
     /// tied to the other token in either reading ([`Error::AmountMismatch`], ADR 0034).
     fn check(&self, intent: Result<uropay_intent::Intent>) -> Result<uropay_intent::Intent> {
+        // Gemini heard the recording itself: it decides the amount, the recipient and the
+        // token (ADR 0037). A local reading that heard the number differently does not
+        // refuse; only a dollar number taken as ether (or the other way round) does, and the
+        // card with the amount, the limits and Touch ID still come before any signature.
+        if self.audio.is_some() {
+            return require_amount_unit(intent?, &self.text, self.second.as_deref());
+        }
         let intent = require_second_reading(
             require_sure_amount(intent, self.amount_sure),
             self.second.as_deref(),
@@ -1044,11 +1059,10 @@ fn cross_check(
     if transcript.is_none() && intent.amount().is_some() {
         return Err(Error::AmountUnverified);
     }
-    if let (Some(transcript), uropay_intent::Intent::Swap(_)) = (transcript, &intent) {
-        if uropay_intent::buy_without_payment(transcript.as_str()) {
-            return Err(Error::CommandIncomplete { missing: "amount" });
-        }
-    }
+    let intent = match transcript {
+        Some(transcript) => require_paid_side(intent, transcript)?,
+        None => intent,
+    };
     match (transcript, intent.amount()) {
         (Some(transcript), Some(amount))
             if !uropay_intent::amount_agrees_with_transcript(&intent, transcript.as_str()) =>
@@ -1061,17 +1075,38 @@ fn cross_check(
     }
 }
 
+/// «купи 0.01 эфира» names only what is received: a swap understood from it would sell an
+/// amount nobody said to pay, so the command is incomplete.
+fn require_paid_side(
+    intent: uropay_intent::Intent,
+    transcript: &uropay_intent::Transcript,
+) -> Result<uropay_intent::Intent> {
+    if matches!(intent, uropay_intent::Intent::Swap(_))
+        && uropay_intent::buy_without_payment(transcript.as_str())
+    {
+        return Err(Error::CommandIncomplete { missing: "amount" });
+    }
+    Ok(intent)
+}
+
 /// The Gemini model to use: an explicit `--model` wins; the CLI default gives way to
 /// `gemini_model` from the settings.
 #[must_use]
 pub fn model_for(config: &Config, requested: &str) -> String {
-    if requested == uropay_intent::DEFAULT_MODEL {
+    let model = if requested == uropay_intent::DEFAULT_MODEL {
         config
             .gemini_model
             .clone()
             .unwrap_or_else(|| requested.to_owned())
     } else {
         requested.to_owned()
+    };
+    // The speech-to-text model writes text, never the JSON intent (ADR 0038, 0039): when it
+    // is chosen, the command is understood by the default model.
+    if model == uropay_intent::TRANSCRIBE_MODEL {
+        uropay_intent::DEFAULT_MODEL.to_owned()
+    } else {
+        model
     }
 }
 
@@ -1327,6 +1362,62 @@ mod tests {
             confirmed_reading(readings, "send 5 dollars"),
             "send 0.018 to vitalik"
         );
+    }
+
+    #[test]
+    fn the_transcription_model_never_understands_the_command() {
+        use super::model_for;
+        let mut config = uropay_core::Config {
+            gemini_model: Some(uropay_intent::TRANSCRIBE_MODEL.to_owned()),
+            ..uropay_core::Config::default()
+        };
+        assert_eq!(
+            model_for(&config, uropay_intent::DEFAULT_MODEL),
+            uropay_intent::DEFAULT_MODEL
+        );
+        assert_eq!(
+            model_for(&config, uropay_intent::TRANSCRIBE_MODEL),
+            uropay_intent::DEFAULT_MODEL
+        );
+        config.gemini_model = Some("gemini-3.5-flash".to_owned());
+        assert_eq!(
+            model_for(&config, uropay_intent::DEFAULT_MODEL),
+            "gemini-3.5-flash"
+        );
+    }
+
+    #[test]
+    fn with_the_recording_gemini_decides_the_amount() {
+        use super::LocalText;
+        use uropay_core::Error;
+        use uropay_intent::Intent;
+
+        let send = |amount: &str| {
+            Intent::from_model_json(&format!(
+                r#"{{"action":"transfer","recipient":"Vitalik","token":"USDC","amount":"{amount}"}}"#
+            ))
+        };
+        let heard = |audio: bool| LocalText {
+            text: "send vitalik 1 dollar".to_owned(),
+            amount_sure: false,
+            second: Some("sent video like 7 dollar".to_owned()),
+            audio: audio.then(|| vec![0u8; 4]),
+        };
+        // The readings disagree on the number and Vosk was unsure: with the recording,
+        // Gemini's answer stands; without it, refused as before.
+        assert!(heard(true).check(send("1")).is_ok());
+        assert!(matches!(
+            heard(false).check(send("1")),
+            Err(Error::AmountUnverified)
+        ));
+        // A dollar number taken as ether is still refused.
+        let ether = Intent::from_model_json(
+            r#"{"action":"transfer","recipient":"Vitalik","token":"ETH","amount":"1"}"#,
+        );
+        assert!(matches!(
+            heard(true).check(ether),
+            Err(Error::AmountMismatch { .. })
+        ));
     }
 
     #[test]

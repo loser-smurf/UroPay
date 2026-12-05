@@ -27,6 +27,9 @@ pub fn run(_config: &Config, args: &SettingsArgs) -> Result<()> {
     let mut changed = false;
 
     if let Some(url) = &args.rpc_url {
+        if config::rpc_url_is_explorer(url) {
+            return Err(Error::RpcNotJsonRpc);
+        }
         config.rpc_url = Some(url.clone());
         changed = true;
     }

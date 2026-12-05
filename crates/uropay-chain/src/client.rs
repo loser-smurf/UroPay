@@ -388,6 +388,11 @@ impl ChainClient {
             .map_err(|_| Error::RpcUnavailable)?;
 
         let bytes = response.bytes().await.map_err(|_| Error::RpcUnavailable)?;
+        // A web page (an explorer such as sepolia.etherscan.io) instead of a node: say so,
+        // rather than showing its HTML.
+        if bytes.trim_ascii_start().starts_with(b"<") {
+            return Err(Error::RpcNotJsonRpc);
+        }
 
         let parsed: Response = serde_json::from_slice(&bytes).map_err(|_| {
             malformed(&format!(

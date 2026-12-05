@@ -23,7 +23,7 @@ pub mod numbers;
 pub use contacts::{Book, Contact, Target};
 pub use gemini::{
     Client, Transcript, Understood, DEFAULT_MODEL, FALLBACK_MODEL, MAX_COMMAND_CHARS,
-    MAX_PROMPT_CONTACTS, MAX_TRANSCRIPT_CHARS,
+    MAX_PROMPT_CONTACTS, MAX_TRANSCRIPT_CHARS, TRANSCRIBE_MODEL,
 };
 pub use intent::{
     amount_agrees_with_transcript, amount_unit_contradicts, buy_without_payment, plain_swap,
