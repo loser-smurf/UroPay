@@ -1,15 +1,53 @@
-# English commands for scripts/eval_intent.sh (ADR 0027):
+# English commands for scripts/eval_intent.sh (ADR 0027, 0029):
 #   VOICE=Samantha PHRASES=scripts/eval/phrases_en.tsv ./scripts/eval_intent.sh
+#   VOICE=Daniel   PHRASES=scripts/eval/phrases_en.tsv ./scripts/eval_intent.sh
+# The recipient «Vitalik» is a contact in the address book.
 # phrase<TAB>expected (several accepted answers separated by " | ")
+# --- transfers, whole dollars
 Send ten dollars to Vitalik	transfer 10 USDC -> Vitalik
-Send zero point zero one ether to Vitalik	transfer 0.01 ETH -> Vitalik
+Send Vitalik five dollars	transfer 5 USDC -> Vitalik
 Pay Vitalik twenty five dollars	transfer 25 USDC -> Vitalik
+Transfer one hundred dollars to Vitalik	transfer 100 USDC -> Vitalik
+Give Vitalik three bucks	transfer 3 USDC -> Vitalik
+Send a dollar to Vitalik	transfer 1 USDC -> Vitalik
+Send Vitalik fifteen USDC	transfer 15 USDC -> Vitalik
+Send twelve dollars to Vitalik	transfer 12 USDC -> Vitalik
+# --- transfers, fractions
+Send Vitalik fifty cents	transfer 0.5 USDC -> Vitalik
+Send one and a half dollars to Vitalik	transfer 1.5 USDC -> Vitalik
+Send two dollars fifty to Vitalik	transfer 2.5 USDC -> Vitalik
+Pay Vitalik zero point five dollars	transfer 0.5 USDC -> Vitalik
+Send Vitalik seventy five cents	transfer 0.75 USDC -> Vitalik
+# --- transfers of ether
+Send zero point zero one ether to Vitalik	transfer 0.01 ETH -> Vitalik | refused amount
+Send Vitalik zero point zero five ether	transfer 0.05 ETH -> Vitalik
+Transfer zero point one ETH to Vitalik	transfer 0.1 ETH -> Vitalik
+Send two ether to Vitalik	transfer 2 ETH -> Vitalik
+# --- swaps
 Swap zero point one dollars to ether	swap 0.1 USDC -> ETH
 Swap one dollar for ether	swap 1 USDC -> ETH
-Sell zero point zero one ether	swap 0.01 ETH -> USDC
+Swap ten dollars to ether	swap 10 USDC -> ETH
 Convert five dollars to ether	swap 5 USDC -> ETH
+Exchange twenty dollars for ether	swap 20 USDC -> ETH
+Buy ether with five dollars	swap 5 USDC -> ETH
+Buy ten dollars of ether	swap 10 USDC -> ETH
+Sell zero point zero one ether	swap 0.01 ETH -> USDC
+Sell zero point zero five ether for dollars	swap 0.05 ETH -> USDC
+Swap zero point zero one ether to USDC	swap 0.01 ETH -> USDC
+Trade one dollar for ether	swap 1 USDC -> ETH
+# --- balance
 Show my balance	balance
 How much ether do I have	balance
-What is the weather today	unsupported
+What is my balance	balance
+How much money do I have	balance
+Check my wallet	balance
+# --- incomplete
 Send ten dollars	incomplete recipient
-Send Vitalik fifty cents	transfer 0.5 USDC -> Vitalik
+# No amount: any refusal that sends nothing is right.
+Send money to Vitalik	incomplete amount | refused amount | incomplete recipient
+Swap dollars to ether	incomplete amount
+Buy some ether	incomplete amount
+# --- not a wallet command
+What is the weather today	unsupported
+Play some music	unsupported
+Set a timer for ten minutes	unsupported

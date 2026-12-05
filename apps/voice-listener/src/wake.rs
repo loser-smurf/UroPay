@@ -15,6 +15,7 @@ use std::time::Duration;
 use tracing::info;
 use uropay_core::{Error, Result};
 use uropay_voice::ipc::{event, Control};
+use uropay_voice::vocabulary::{canonical_number, is_number_word, Language, Vocabulary, UNKNOWN};
 use uropay_voice::wake::{is_wake_phrase, Resampler, WAKE_SAMPLE_RATE};
 use vosk::{DecodingState, LogLevel, Model, Recognizer};
 
@@ -35,22 +36,62 @@ pub fn load(dir: &Path) -> Result<Model> {
 /// Longest text handed to the app, in characters.
 const MAX_TEXT_CHARS: usize = 300;
 
-/// What one model heard: the text and its mean word confidence (0..=1, Vosk's own scale).
+/// A number or a name of the vocabulary reading below this confidence is not trusted
+/// (ADR 0028). On synthesized speech correct words scored 1.0, while a name pulled onto a
+/// contact scored 0.45–0.72 and a lost «ноль» left its neighbours at 0.65–0.71. A word
+/// score, not money.
+const SURE: f32 = 0.85;
+
+/// One speech model and the language it was trained on (from its folder name).
+pub struct SpeechModel {
+    /// The Vosk model.
+    pub model: Model,
+    /// `None` for an unknown folder: such a model gets no grammar pass.
+    pub language: Option<Language>,
+}
+
+/// Loads a speech model and reads its language from the folder name.
+pub fn load_speech(dir: &Path) -> Result<SpeechModel> {
+    let language = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(Language::of_model);
+    Ok(SpeechModel {
+        model: load(dir)?,
+        language,
+    })
+}
+
+/// One recognized word.
+struct Word {
+    text: String,
+    confidence: f32,
+}
+
+/// What the listener hands to the app.
 pub struct Heard {
     /// Recognized text, capped.
     pub text: String,
-    /// Mean confidence of the words; used only to pick a language, never for money.
-    pub confidence: f32,
+    /// `false` when two confident readings heard different numbers: the app then refuses an
+    /// amount instead of trusting either.
+    pub amount_sure: bool,
+    /// Whether the text came from the grammar pass; logged, never sent.
+    pub from_grammar: bool,
 }
 
-/// The text of one recorded command, recognized on this Mac by one model (ADR 0026).
-///
-/// Runs over exactly the recorded samples after the command ended. This text is what the
-/// app sends to Gemini; the audio itself never leaves the Mac. `None` when nothing was
-/// recognized.
-pub fn transcribe(model: &Model, samples: &[i16], sample_rate: u32) -> Option<Heard> {
+/// Recognizes `samples` once, freely or bound to `grammar`; [`UNKNOWN`] words are dropped.
+fn words_of(
+    model: &Model,
+    grammar: Option<&[&str]>,
+    samples: &[i16],
+    sample_rate: u32,
+) -> Option<Vec<Word>> {
     #[allow(clippy::cast_precision_loss)] // 16 000 is exact in f32
-    let mut recognizer = Recognizer::new(model, WAKE_SAMPLE_RATE as f32)?;
+    let rate = WAKE_SAMPLE_RATE as f32;
+    let mut recognizer = match grammar {
+        Some(grammar) => Recognizer::new_with_grammar(model, rate, grammar)?,
+        None => Recognizer::new(model, rate)?,
+    };
     recognizer.set_words(true);
     let mut resampler = Resampler::new(sample_rate);
     let mut pcm: Vec<i16> = Vec::with_capacity(samples.len() / 2);
@@ -61,24 +102,125 @@ pub fn transcribe(model: &Model, samples: &[i16], sample_rate: u32) -> Option<He
         }
     }
     let result = recognizer.final_result().single()?;
-    let text: String = result.text.trim().chars().take(MAX_TEXT_CHARS).collect();
-    if text.is_empty() || result.result.is_empty() {
-        return None;
-    }
-    #[allow(clippy::cast_precision_loss)] // a word count, far below 2^24
-    let confidence =
-        result.result.iter().map(|word| word.conf).sum::<f32>() / result.result.len() as f32;
-    Some(Heard { text, confidence })
+    let words: Vec<Word> = result
+        .result
+        .iter()
+        .filter(|word| word.word != UNKNOWN)
+        .map(|word| Word {
+            text: word.word.to_lowercase(),
+            confidence: word.conf,
+        })
+        .collect();
+    (!words.is_empty()).then_some(words)
 }
 
-/// Recognizes with every model (Russian, English) and keeps the most confident text: a
-/// model hearing a language it does not know produces low-confidence words.
-pub fn transcribe_best(models: &[Model], samples: &[i16], sample_rate: u32) -> Option<String> {
-    models
+fn text_of(words: &[Word]) -> String {
+    let text = words
         .iter()
-        .filter_map(|model| transcribe(model, samples, sample_rate))
-        .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
-        .map(|heard| heard.text)
+        .map(|word| word.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    text.chars().take(MAX_TEXT_CHARS).collect()
+}
+
+#[allow(clippy::cast_precision_loss)] // a word count, far below 2^24
+fn mean(words: &[Word]) -> f32 {
+    words.iter().map(|word| word.confidence).sum::<f32>() / words.len() as f32
+}
+
+/// The text of one recorded command, recognized on this Mac (ADR 0026, 0028). The audio
+/// itself never leaves the Mac.
+///
+/// 1. Every model recognizes the command freely; the language is the one whose reading has
+///    the most confident command words ([`command_score`]), then the higher mean confidence.
+/// 2. The same model recognizes it again bound to the command vocabulary. For Russian (with
+///    the user's contact names) that text replaces the free one only when every number and
+///    name in it is confident **and** its number words are exactly those of the free text:
+///    the vocabulary may fix a name or a verb, never an amount (it turned «свапни» into
+///    «два мне» and «Пете» into «пяти»). For English the second reading only checks the
+///    numbers.
+/// 3. The amount is not trusted when a confident vocabulary reading heard other numbers than
+///    the free text. A merely unsure number is not refused: on synthesized speech that
+///    refused 7 of 39 correct Russian commands («сотую» scores 0.4–0.6); the card before
+///    Touch ID shows the amount.
+///
+/// `None` when nothing was recognized.
+pub fn transcribe_best(
+    models: &[SpeechModel],
+    names: &[String],
+    samples: &[i16],
+    sample_rate: u32,
+) -> Option<Heard> {
+    let (speech, words) = models
+        .iter()
+        .filter_map(|speech| {
+            words_of(&speech.model, None, samples, sample_rate).map(|words| (speech, words))
+        })
+        .max_by(|a, b| {
+            let (a_score, b_score) = (command_score(a.0, &a.1), command_score(b.0, &b.1));
+            a_score
+                .total_cmp(&b_score)
+                .then(mean(&a.1).total_cmp(&mean(&b.1)))
+        })?;
+
+    let mut readings_disagree = false;
+    if let Some(language) = speech.language {
+        let vocabulary = Vocabulary::for_language(language, names);
+        if let Some(bound) = words_of(
+            &speech.model,
+            Some(&vocabulary.grammar()),
+            samples,
+            sample_rate,
+        ) {
+            let confident = bound
+                .iter()
+                .all(|word| !vocabulary.is_critical(&word.text) || word.confidence >= SURE);
+            let same_numbers = numbers(language, &bound) == numbers(language, &words);
+            if confident && same_numbers && vocabulary.may_replace_text() {
+                return Some(Heard {
+                    text: text_of(&bound),
+                    amount_sure: true,
+                    from_grammar: true,
+                });
+            }
+            // Two confident readings of one audio with different numbers: neither amount
+            // can be trusted («zero point zero one» against «point zero one»).
+            readings_disagree = confident && !same_numbers;
+        }
+    }
+
+    Some(Heard {
+        text: text_of(&words),
+        amount_sure: !readings_disagree,
+        from_grammar: false,
+    })
+}
+
+/// How much of a free reading is a wallet command in the model's own language: the summed
+/// confidence of its verbs, tokens, numbers and balance words (names and function words
+/// excluded). Picks the language: the
+/// Russian model confidently spells English speech in Cyrillic («сэнд виталик файв
+/// дональдс», mean 0.95 against 0.82), but those are not Russian command words.
+fn command_score(speech: &SpeechModel, words: &[Word]) -> f32 {
+    let Some(language) = speech.language else {
+        return 0.0;
+    };
+    let vocabulary = Vocabulary::for_language(language, &[]);
+    words
+        .iter()
+        .filter(|word| vocabulary.carries_command(&word.text))
+        .map(|word| word.confidence)
+        .sum()
+}
+
+/// The number words of a text, in order.
+fn numbers(language: Language, words: &[Word]) -> Vec<&str> {
+    words
+        .iter()
+        .map(|word| word.text.as_str())
+        .filter(|word| is_number_word(language, word))
+        .map(canonical_number)
+        .collect()
 }
 
 /// Listens until `quit` or the end of stdin. Returns the process exit code.
@@ -159,22 +301,33 @@ pub fn listen(
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-    /// Live: `UROPAY_DRAFT_WAV=<16-bit mono WAV> UROPAY_VOSK_MODEL=<dir> cargo test -p
-    /// voice-listener --features wake -- --ignored text_of`. Prints the text of one file.
+    /// Live: `UROPAY_WAVS="<16-bit mono WAV>:…" UROPAY_VOSK_MODELS="<dir>:<dir>"
+    /// UROPAY_NAMES="Vitalik" cargo test -p voice-listener --features wake -- --ignored
+    /// text_of`. Prints what the app would receive for each file.
     #[test]
-    #[ignore = "needs the Vosk model and a WAV file"]
-    fn text_of_a_recorded_command() {
-        let wav = std::fs::read(std::env::var("UROPAY_DRAFT_WAV").unwrap()).unwrap();
-        let model = super::load(std::path::Path::new(
-            &std::env::var("UROPAY_VOSK_MODEL").unwrap(),
-        ))
-        .unwrap();
-        let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
-        let samples: Vec<i16> = wav[data..]
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+    #[ignore = "needs the Vosk models and WAV files"]
+    fn text_of_recorded_commands() {
+        let models: Vec<super::SpeechModel> = std::env::var("UROPAY_VOSK_MODELS")
+            .unwrap()
+            .split(':')
+            .map(|dir| super::load_speech(std::path::Path::new(dir)).unwrap())
             .collect();
-        let heard = super::transcribe(&model, &samples, 16_000).expect("text");
-        println!("text: {:?} confidence {:.3}", heard.text, heard.confidence);
+        let names: Vec<String> = std::env::var("UROPAY_NAMES")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        for path in std::env::var("UROPAY_WAVS").unwrap().split(':') {
+            let wav = std::fs::read(path).unwrap();
+            let (samples, rate) = uropay_voice::read_wav_i16(&wav).unwrap();
+            match super::transcribe_best(&models, &names, &samples, rate) {
+                Some(heard) => println!(
+                    "{path}: {:?} amount_sure={} grammar={}",
+                    heard.text, heard.amount_sure, heard.from_grammar
+                ),
+                None => println!("{path}: nothing"),
+            }
+        }
     }
 }

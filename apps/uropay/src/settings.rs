@@ -9,7 +9,7 @@
 //! Microphone and contacts settings are P1.
 
 use uropay_core::config;
-use uropay_core::{Config, Error, Locale, Result, UsdCents};
+use uropay_core::{Config, Error, Locale, Result, SpeechLanguage, UsdCents};
 use uropay_signer::macos::MacKeychain;
 use uropay_signer::{Item, KeychainStore, StateFile};
 
@@ -56,6 +56,10 @@ pub fn run(_config: &Config, args: &SettingsArgs) -> Result<()> {
     }
     if let Some(locale) = &args.locale {
         config.locale = parse_locale(locale)?;
+        changed = true;
+    }
+    if let Some(language) = &args.speech_language {
+        config.speech_language = parse_speech_language(language)?;
         changed = true;
     }
     if let Some(device) = &args.voice_device {
@@ -127,6 +131,17 @@ fn parse_locale(text: &str) -> Result<Locale> {
     }
 }
 
+fn parse_speech_language(text: &str) -> Result<SpeechLanguage> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(SpeechLanguage::Auto),
+        "ru" => Ok(SpeechLanguage::Ru),
+        "en" => Ok(SpeechLanguage::En),
+        _ => Err(Error::SettingInvalid {
+            reason: "the command language must be `auto`, `ru` or `en`",
+        }),
+    }
+}
+
 fn print_settings(config: &Config) {
     let ru = config.locale == Locale::Ru;
     println!(
@@ -189,6 +204,11 @@ fn print_settings(config: &Config) {
         } else {
             "default"
         })
+    );
+    println!(
+        "{}{}",
+        if ru { "Речь:      " } else { "Speech:    " },
+        crate::menubar::wake::speech_model_names(config.speech_language).join(", ")
     );
     println!(
         "Gemini:    {}",
@@ -286,6 +306,22 @@ mod tests {
         for bad in ["", "1", "enable", "off please"] {
             assert!(parse_on_off(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_command_language_is_parsed_strictly() {
+        use super::parse_speech_language;
+        use uropay_core::SpeechLanguage;
+        assert_eq!(
+            parse_speech_language("auto").expect("auto"),
+            SpeechLanguage::Auto
+        );
+        assert_eq!(
+            parse_speech_language(" RU ").expect("ru"),
+            SpeechLanguage::Ru
+        );
+        assert_eq!(parse_speech_language("en").expect("en"), SpeechLanguage::En);
+        assert!(parse_speech_language("de").is_err());
     }
 
     #[test]

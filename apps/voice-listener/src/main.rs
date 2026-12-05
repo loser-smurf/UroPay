@@ -71,17 +71,21 @@ struct Args {
     /// event and exit. The microphone is not opened.
     #[arg(long, value_name = "FILE")]
     transcribe: Option<std::path::PathBuf>,
+    /// A contact name the command may contain, for the vocabulary pass (ADR 0028). Names
+    /// only, never addresses; give it once per contact.
+    #[arg(long, value_name = "NAME")]
+    name: Vec<String>,
 }
 
 /// The local speech model, when this build has Vosk and the folder loads.
 #[cfg(feature = "wake")]
-type SpeechModel = vosk::Model;
+type SpeechModel = wake::SpeechModel;
 #[cfg(not(feature = "wake"))]
 struct SpeechModel;
 
 #[cfg(feature = "wake")]
 fn load_speech_model(dir: &std::path::Path) -> Option<SpeechModel> {
-    match wake::load(dir) {
+    match wake::load_speech(dir) {
         Ok(model) => Some(model),
         Err(error) => {
             // The app reports a command without text as «not recognized»; audio is not sent.
@@ -104,13 +108,39 @@ fn load_speech_models(dirs: &[std::path::PathBuf]) -> Vec<SpeechModel> {
         .collect()
 }
 
+/// The command text and whether its amount was heard confidently.
+struct CommandText {
+    text: String,
+    amount_sure: bool,
+}
+
 #[cfg(feature = "wake")]
-fn text_of(models: &[SpeechModel], samples: &[i16], sample_rate: u32) -> Option<String> {
-    wake::transcribe_best(models, samples, sample_rate)
+fn text_of(
+    models: &[SpeechModel],
+    names: &[String],
+    samples: &[i16],
+    sample_rate: u32,
+) -> Option<CommandText> {
+    let heard = wake::transcribe_best(models, names, samples, sample_rate)?;
+    // Which pass won and whether the amount is trusted; never the text itself.
+    info!(
+        vocabulary = heard.from_grammar,
+        amount_sure = heard.amount_sure,
+        "command recognized"
+    );
+    Some(CommandText {
+        text: heard.text,
+        amount_sure: heard.amount_sure,
+    })
 }
 
 #[cfg(not(feature = "wake"))]
-fn text_of(_models: &[SpeechModel], _samples: &[i16], _sample_rate: u32) -> Option<String> {
+fn text_of(
+    _models: &[SpeechModel],
+    _names: &[String],
+    _samples: &[i16],
+    _sample_rate: u32,
+) -> Option<CommandText> {
     None
 }
 
@@ -137,7 +167,7 @@ fn main() {
 
 fn run(args: &Args) -> Result<u8> {
     if let Some(file) = &args.transcribe {
-        return transcribe_file(file, &args.speech_model);
+        return transcribe_file(file, &args.speech_model, &args.name);
     }
 
     let host = cpal::default_host();
@@ -216,6 +246,7 @@ fn run(args: &Args) -> Result<u8> {
                     frame_len,
                     sample_rate,
                     &speech_model,
+                    &args.name,
                 )
             }
             Ok(Control::Ping) => emit(&json!({"event": "pong"})),
@@ -267,6 +298,7 @@ fn record_one(
     frame_len: usize,
     sample_rate: u32,
     speech_model: &[SpeechModel],
+    names: &[String],
 ) -> Result<u8> {
     let mut recorder = Recorder::new(RecorderConfig::default(), FRAME_MS);
     let mut buffered: Vec<i16> = Vec::with_capacity(frame_len * 2);
@@ -343,7 +375,7 @@ fn record_one(
             );
             write_audio(data)?;
             // Local speech to text of exactly this audio (ADR 0026).
-            let text = text_of(speech_model, data, sample_rate);
+            let heard = text_of(speech_model, names, data, sample_rate);
             emit(&json!({
                 "event": "done",
                 "reason": reason.as_str(),
@@ -353,7 +385,8 @@ fn record_one(
                 "wav_bytes": wav.len(),
                 "level_dbfs": level,
                 "dropped_chunks": dropped,
-                "text": text,
+                "text": heard.as_ref().map(|heard| heard.text.as_str()),
+                "amount_sure": heard.as_ref().is_some_and(|heard| heard.amount_sure),
             }));
             Ok(0)
         }
@@ -363,7 +396,11 @@ fn record_one(
 
 /// Recognizes one WAV file and answers `{"event":"transcript","text":…}`; `text` is `null`
 /// when nothing was recognized. The microphone is never opened.
-fn transcribe_file(file: &std::path::Path, dirs: &[std::path::PathBuf]) -> Result<u8> {
+fn transcribe_file(
+    file: &std::path::Path,
+    dirs: &[std::path::PathBuf],
+    names: &[String],
+) -> Result<u8> {
     let unreadable = Error::VoiceUnavailable {
         reason: "cannot read the WAV file (16-bit PCM expected)",
     };
@@ -377,8 +414,12 @@ fn transcribe_file(file: &std::path::Path, dirs: &[std::path::PathBuf]) -> Resul
             reason: "no speech model loaded (run scripts/fetch_vosk.sh)",
         });
     }
-    let text = text_of(&models, &samples, sample_rate);
-    emit(&json!({"event": event::TRANSCRIPT, "text": text}));
+    let heard = text_of(&models, names, &samples, sample_rate);
+    emit(&json!({
+        "event": event::TRANSCRIPT,
+        "text": heard.as_ref().map(|heard| heard.text.as_str()),
+        "amount_sure": heard.as_ref().is_some_and(|heard| heard.amount_sure),
+    }));
     Ok(0)
 }
 

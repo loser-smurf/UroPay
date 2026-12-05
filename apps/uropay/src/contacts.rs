@@ -149,6 +149,7 @@ mod tests {
             voice_responses: true,
             sound_ducking: true,
             gemini_model: None,
+            speech_language: uropay_core::SpeechLanguage::Auto,
         }
     }
 

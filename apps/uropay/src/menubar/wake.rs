@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 use uropay_voice::frame::{read_frame, OwnedFrame};
 use uropay_voice::ipc::event;
 
+use uropay_core::SpeechLanguage;
+
 use crate::voice;
 
 /// Folder name of the wake-word model inside `<data dir>/models` (`scripts/fetch_vosk.sh`).
@@ -36,14 +38,35 @@ const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 /// word, which is Russian.
 pub const EN_MODEL_NAME: &str = "vosk-model-small-en-us-0.15";
 
-/// Speech-to-text models that are downloaded: Russian first, then English.
+/// Speech-to-text models for the language chosen in the settings (ADR 0029) that are
+/// downloaded: Russian first, then English.
 #[must_use]
 pub fn speech_model_dirs() -> Vec<PathBuf> {
+    let language = uropay_core::config::default_path()
+        .and_then(|path| uropay_core::Config::load_or_default(&path))
+        .map(|config| config.speech_language)
+        .unwrap_or_default();
+    speech_model_dirs_for(language)
+}
+
+/// The model folders a language uses, by name.
+#[must_use]
+pub fn speech_model_names(language: SpeechLanguage) -> &'static [&'static str] {
+    match language {
+        SpeechLanguage::Auto => &[MODEL_NAME, EN_MODEL_NAME],
+        SpeechLanguage::Ru => &[MODEL_NAME],
+        SpeechLanguage::En => &[EN_MODEL_NAME],
+    }
+}
+
+/// Downloaded speech models of `language`.
+#[must_use]
+pub fn speech_model_dirs_for(language: SpeechLanguage) -> Vec<PathBuf> {
     let Ok(models) = uropay_core::config::default_data_dir().map(|dir| dir.join("models")) else {
         return Vec::new();
     };
-    [MODEL_NAME, EN_MODEL_NAME]
-        .into_iter()
+    speech_model_names(language)
+        .iter()
         .map(|name| models.join(name))
         .filter(|dir| model_present(dir))
         .collect()
@@ -221,7 +244,18 @@ fn open_panel() {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-    use super::{model_present, MODEL_NAME};
+    use super::{model_present, speech_model_names, EN_MODEL_NAME, MODEL_NAME};
+    use uropay_core::SpeechLanguage;
+
+    #[test]
+    fn the_command_language_picks_the_speech_models() {
+        assert_eq!(
+            speech_model_names(SpeechLanguage::Auto),
+            [MODEL_NAME, EN_MODEL_NAME]
+        );
+        assert_eq!(speech_model_names(SpeechLanguage::Ru), [MODEL_NAME]);
+        assert_eq!(speech_model_names(SpeechLanguage::En), [EN_MODEL_NAME]);
+    }
 
     #[test]
     fn an_incomplete_model_folder_is_not_used() {

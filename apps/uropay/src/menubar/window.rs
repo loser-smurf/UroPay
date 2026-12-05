@@ -35,7 +35,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use eframe::egui;
 use zeroize::{Zeroize, Zeroizing};
 
-use uropay_core::{config, Config, Error, Locale, UsdCents};
+use uropay_core::{config, Config, Error, Locale, SpeechLanguage, UsdCents};
 use uropay_intent::{Book, Contact, Intent, Target};
 use uropay_signer::macos::MacKeychain;
 use uropay_signer::{
@@ -45,6 +45,7 @@ use uropay_signer::{
 use super::text::{labels, Labels};
 use super::theme::{self, Palette};
 use super::usd;
+use super::wake;
 use crate::{macos_contacts, voice};
 
 /// Models offered in the list; any other valid name can be typed under «Other…».
@@ -1114,10 +1115,75 @@ impl SettingsWindow {
 
     /// Microphone choice, microphone test and command recognition. Stays interactive while
     /// a recording runs, so it can be cancelled.
+    /// The saved command language.
+    fn speech_language(&self) -> SpeechLanguage {
+        self.config
+            .as_ref()
+            .map_or(SpeechLanguage::Auto, |config| config.speech_language)
+    }
+
+    /// Saves only the command language, right away; the next command uses its model.
+    fn save_speech_language(&mut self, language: SpeechLanguage) {
+        let labels = self.labels;
+        let Some(current) = &self.config else {
+            self.voice_notice = Notice::error(labels.settings_unreadable);
+            return;
+        };
+        let mut next = current.clone();
+        next.speech_language = language;
+        let locale = self.locale();
+        match next.save(&self.path) {
+            Ok(()) => {
+                self.config = Some(next);
+                self.voice_notice = Notice::ok(labels.speech_saved);
+            }
+            Err(error) => self.voice_notice = Notice::error(error.localized(locale)),
+        }
+    }
+
+    /// Command language and the speech model it uses.
+    fn speech_language_ui(&mut self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        let current = self.speech_language();
+        let mut chosen = current;
+        ui.horizontal(|ui| {
+            ui.label(l.speech_language);
+            egui::ComboBox::from_id_salt("uropay.speech-language")
+                .selected_text(speech_language_title(l, current))
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for language in [SpeechLanguage::Auto, SpeechLanguage::Ru, SpeechLanguage::En] {
+                        ui.selectable_value(
+                            &mut chosen,
+                            language,
+                            speech_language_title(l, language),
+                        );
+                    }
+                });
+        });
+        if chosen != current {
+            self.save_speech_language(chosen);
+        }
+        let present = wake::speech_model_dirs_for(chosen);
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(format!("{}:", l.speech_model));
+            for name in wake::speech_model_names(chosen) {
+                ui.monospace(*name);
+                if !present.iter().any(|dir| dir.ends_with(name)) {
+                    ui.colored_label(pal(ui).orange, l.speech_model_missing);
+                }
+            }
+        });
+        ui.small(l.speech_note);
+    }
+
     fn voice_ui(&mut self, ui: &mut egui::Ui) {
         let l = self.labels;
         let busy = self.busy();
         let running = self.running();
+
+        ui.add_enabled_ui(!busy, |ui| self.speech_language_ui(ui));
+        ui.add_space(4.0);
 
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal(|ui| {
@@ -1378,6 +1444,15 @@ pub(super) fn describe_intent(l: &Labels, intent: &Intent) -> String {
 
 /// What is written to `config.json`: the default model is stored as «not set», so a later
 /// change of the default reaches this user too.
+/// How a command language is named in the window.
+fn speech_language_title(l: &Labels, language: SpeechLanguage) -> &'static str {
+    match language {
+        SpeechLanguage::Auto => l.speech_auto,
+        SpeechLanguage::Ru => "Русский",
+        SpeechLanguage::En => "English",
+    }
+}
+
 fn stored_model(model: &str) -> Option<String> {
     let model = model.trim();
     (!model.is_empty() && model != uropay_intent::DEFAULT_MODEL).then(|| model.to_owned())

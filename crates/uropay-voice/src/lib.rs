@@ -7,6 +7,8 @@
 //!   silence, and stop at the duration limit regardless of what is said;
 //! - [`frame`] writes a plain 16-bit mono WAV from integer samples and defines the stdout
 //!   framing for the listener (`URP1` magic, typed frames, explicit length);
+//! - [`vocabulary`] lists the words of a command and the user's contact names, for a
+//!   second, grammar-bound recognition pass (ADR 0028);
 //! - [`wake`] spots the wake word «Уро» in local recognizer text and resamples to 16 kHz;
 //! - [`ipc`] parses stdin control lines (`start`, `cancel`, `quit`) and builds the event
 //!   JSON. Control goes in on stdin, events and audio out on stdout, logs on stderr.
@@ -23,6 +25,7 @@ pub mod condition;
 pub mod frame;
 pub mod ipc;
 pub mod recorder;
+pub mod vocabulary;
 pub mod wake;
 
 pub use condition::{condition, to_send_rate, SEND_RATE};

@@ -49,6 +49,9 @@ pub struct Recording {
     /// The command as text, recognized on this Mac by the listener's Vosk model. `None`
     /// without the model or when nothing was recognized.
     pub text: Option<String>,
+    /// Whether the listener heard the numbers of [`Recording::text`] confidently and its two
+    /// readings agreed on them (ADR 0028). `false`: an amount is refused.
+    pub amount_sure: bool,
     samples: Vec<i16>,
 }
 
@@ -176,6 +179,10 @@ impl Listener {
             for model in speech_models() {
                 command.arg("--speech-model").arg(model);
             }
+            // Contact names (never addresses) help the recognizer hear them (ADR 0028).
+            for name in intent::contact_names(args.contacts.as_deref()) {
+                command.arg(format!("--name={name}"));
+            }
         }
 
         let mut child = command.spawn().map_err(|_| Error::VoiceUnavailable {
@@ -297,6 +304,10 @@ impl Listener {
                                         .get("text")
                                         .and_then(Value::as_str)
                                         .map(ToOwned::to_owned),
+                                    amount_sure: value
+                                        .get("amount_sure")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
                                     samples,
                                 }),
                                 _ => match value.get("reason").and_then(Value::as_str) {
@@ -428,7 +439,11 @@ pub async fn understand(
     let key = crate::gemini_key::load()?;
     let client = uropay_intent::Client::new(key, model)?;
     let names = intent::contact_names(contacts);
-    understand_checked(&client, text, &names).await
+    let heard = LocalText {
+        text: text.to_owned(),
+        amount_sure: recording.amount_sure,
+    };
+    understand_checked(&client, &heard, &names).await
 }
 
 /// The local text as it is sent and checked: number words → digits, scrubbed, capped.
@@ -443,15 +458,42 @@ pub(crate) fn local_command(text: &str) -> uropay_intent::Transcript {
 /// # Errors
 ///
 /// Gemini and strict-intent errors, [`Error::AmountMismatch`] and
-/// [`Error::CommandIncomplete`] from the cross-check.
+/// [`Error::CommandIncomplete`] from the cross-check, [`Error::AmountUnverified`] for an
+/// amount the recognizer was not sure of.
 pub(crate) async fn understand_checked(
     client: &uropay_intent::Client,
-    text: &str,
+    heard: &LocalText,
     names: &[String],
 ) -> Result<uropay_intent::Intent> {
-    let local = local_command(text);
+    let local = local_command(&heard.text);
     let understood = client.understand_text(&local, names).await?;
-    cross_check(understood.intent, Some(&local))
+    require_sure_amount(
+        cross_check(understood.intent, Some(&local)),
+        heard.amount_sure,
+    )
+}
+
+/// A command recognized on this Mac.
+pub struct LocalText {
+    /// The text as the recognizer heard it.
+    pub text: String,
+    /// Whether its numbers were heard confidently (ADR 0028); typed text is sure.
+    pub amount_sure: bool,
+}
+
+/// Refuses an amount the recognizer was not sure of ([`Error::AmountUnverified`]: «repeat
+/// the command»). The cross-check cannot catch a misheard number: the local text and Gemini
+/// then agree on the same wrong amount, as «zero point zero one» heard as «point zero one».
+/// A command without an amount (balance) passes.
+fn require_sure_amount(
+    intent: Result<uropay_intent::Intent>,
+    amount_sure: bool,
+) -> Result<uropay_intent::Intent> {
+    let intent = intent?;
+    if !amount_sure && intent.amount().is_some() {
+        return Err(Error::AmountUnverified);
+    }
+    Ok(intent)
 }
 
 /// Reports the length of one command without Gemini and without a plan.
@@ -604,7 +646,7 @@ pub async fn recognize(
         Ok(understood) => (understood.intent, Some(understood.json)),
         Err(error) => (Err(error), None),
     };
-    let intent = cross_check(intent, Some(&local));
+    let intent = require_sure_amount(cross_check(intent, Some(&local)), recording.amount_sure);
     Ok(Recognition {
         transcript: Ok(local),
         intent,
@@ -619,7 +661,7 @@ pub async fn recognize(
 ///
 /// [`Error::VoiceUnavailable`] without the speech model or for an unreadable file,
 /// [`Error::VoiceNoSpeech`] when nothing was recognized.
-pub fn transcribe_file(path: &std::path::Path) -> Result<String> {
+pub fn transcribe_file(path: &std::path::Path, contacts: Option<&str>) -> Result<LocalText> {
     let models = speech_models();
     if models.is_empty() {
         return Err(Error::VoiceUnavailable {
@@ -629,6 +671,9 @@ pub fn transcribe_file(path: &std::path::Path) -> Result<String> {
     let mut command = listener_command();
     for model in models {
         command.arg("--speech-model").arg(model);
+    }
+    for name in intent::contact_names(contacts) {
+        command.arg(format!("--name={name}"));
     }
     command
         .arg("--transcribe")
@@ -665,13 +710,21 @@ pub fn transcribe_file(path: &std::path::Path) -> Result<String> {
         }
     };
     let _ = child.wait();
-    answer?
+    let answer = answer?;
+    let text = answer
         .get("text")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(ToOwned::to_owned)
-        .ok_or(Error::VoiceNoSpeech)
+        .ok_or(Error::VoiceNoSpeech)?;
+    Ok(LocalText {
+        text,
+        amount_sure: answer
+            .get("amount_sure")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
 }
 
 /// Runs `uropay voice` (plan only; `--record-only`; `--list-devices`).
@@ -711,6 +764,36 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
     use super::{levels_of, Levels};
+
+    #[test]
+    fn an_amount_the_recognizer_was_not_sure_of_is_refused_and_a_balance_is_not() {
+        use super::require_sure_amount;
+        use uropay_core::Error;
+        use uropay_intent::Intent;
+
+        // «zero point zero one» heard as «point zero one»: text and Gemini agree on 0.1, so
+        // only the listener's doubt can stop it.
+        let transfer = Intent::from_model_json(
+            r#"{"action":"transfer","recipient":"Vitalik","token":"ETH","amount":"0.1"}"#,
+        )
+        .expect("valid");
+        assert!(matches!(
+            require_sure_amount(Ok(transfer.clone()), false),
+            Err(Error::AmountUnverified)
+        ));
+        assert_eq!(
+            require_sure_amount(Ok(transfer.clone()), true).expect("sure"),
+            transfer
+        );
+        assert_eq!(
+            require_sure_amount(Ok(Intent::Balance), false).expect("no amount"),
+            Intent::Balance
+        );
+        assert!(matches!(
+            require_sure_amount(Err(Error::CommandNotUnderstood), true),
+            Err(Error::CommandNotUnderstood)
+        ));
+    }
 
     #[test]
     fn local_number_words_check_the_amount_gemini_returns() {

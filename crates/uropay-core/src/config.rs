@@ -61,6 +61,19 @@ pub enum Locale {
     Ru,
 }
 
+/// The language spoken commands are recognized in, on this Mac (ADR 0029).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeechLanguage {
+    /// Both models; the one that heard a wallet command wins (default).
+    #[default]
+    Auto,
+    /// Only the Russian model.
+    Ru,
+    /// Only the English model.
+    En,
+}
+
 /// Spending limits, in whole cents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -131,6 +144,8 @@ pub struct Config {
     pub sound_ducking: bool,
     /// Gemini model name. `None` means the built-in default of the intent engine.
     pub gemini_model: Option<String>,
+    /// Language of spoken commands; picks the local speech model.
+    pub speech_language: SpeechLanguage,
 }
 
 impl Default for Config {
@@ -146,6 +161,7 @@ impl Default for Config {
             voice_responses: true,
             sound_ducking: true,
             gemini_model: None,
+            speech_language: SpeechLanguage::Auto,
         }
     }
 }
@@ -362,6 +378,7 @@ struct WireConfig {
     voice_responses: bool,
     sound_ducking: bool,
     gemini_model: Option<String>,
+    speech_language: SpeechLanguage,
 }
 
 impl Default for WireConfig {
@@ -420,6 +437,7 @@ impl From<&Config> for WireConfig {
             voice_responses: config.voice_responses,
             sound_ducking: config.sound_ducking,
             gemini_model: config.gemini_model.clone(),
+            speech_language: config.speech_language,
         }
     }
 }
@@ -461,6 +479,7 @@ impl TryFrom<WireConfig> for Config {
             voice_responses: wire.voice_responses,
             sound_ducking: wire.sound_ducking,
             gemini_model: wire.gemini_model,
+            speech_language: wire.speech_language,
         };
 
         config.validate()?;
@@ -526,7 +545,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{default_path, Config, Limits, Locale};
+    use super::{default_path, Config, Limits, Locale, SpeechLanguage};
     use crate::error::Error;
     use crate::money::UsdCents;
     use crate::op::MAX_SLIPPAGE_BPS;
@@ -572,11 +591,32 @@ mod tests {
                 daily: UsdCents::from_cents(50_000),
             },
             rpc_url: Some("https://rpc.example.org/sepolia".to_owned()),
+            speech_language: SpeechLanguage::En,
             ..Config::default()
         };
 
         config.save(&path).expect("save");
         assert_eq!(Config::load(&path).expect("load"), config);
+    }
+
+    #[test]
+    fn an_older_file_without_a_speech_language_listens_to_both() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = temp_config(&dir);
+        Config::default().save(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let older = text.replace(",\n  \"speech_language\": \"auto\"", "");
+        assert!(!older.contains("speech_language"), "{older}");
+        std::fs::write(&path, older).expect("write");
+        assert_eq!(
+            Config::load(&path).expect("load").speech_language,
+            SpeechLanguage::Auto
+        );
+        std::fs::write(&path, text.replace("\"auto\"", "\"de\"")).expect("write");
+        assert!(
+            Config::load(&path).is_err(),
+            "an unknown language is refused"
+        );
     }
 
     #[test]

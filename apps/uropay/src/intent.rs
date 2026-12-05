@@ -77,10 +77,19 @@ pub(crate) async fn understand(
         return Intent::from_model_json(&text);
     }
 
+    let book = args.contacts.clone().unwrap_or_else(|| {
+        data_dir
+            .join("contacts.json")
+            .to_string_lossy()
+            .into_owned()
+    });
     // The command as text: recognized on this Mac from the WAV file, or given as is.
-    let text = match (&args.audio, &args.text) {
-        (Some(audio), _) => crate::voice::transcribe_file(Path::new(audio))?,
-        (None, Some(text)) => text.clone(),
+    let heard = match (&args.audio, &args.text) {
+        (Some(audio), _) => crate::voice::transcribe_file(Path::new(audio), Some(&book))?,
+        (None, Some(text)) => crate::voice::LocalText {
+            text: text.clone(),
+            amount_sure: true,
+        },
         (None, None) => {
             return Err(Error::IntentInvalid {
                 reason: "no command: give --audio, --text or --response",
@@ -91,14 +100,8 @@ pub(crate) async fn understand(
     let key = crate::gemini_key::load()?;
     let client = uropay_intent::Client::new(key, &crate::voice::model_for(config, &args.model))?;
     tracing::info!(model = client.model(), "one command goes to Gemini as text");
-    let book = args.contacts.clone().unwrap_or_else(|| {
-        data_dir
-            .join("contacts.json")
-            .to_string_lossy()
-            .into_owned()
-    });
     let names = contact_names(Some(&book));
-    crate::voice::understand_checked(&client, &text, &names).await
+    crate::voice::understand_checked(&client, &heard, &names).await
 }
 
 /// A recipient after local resolution.

@@ -395,7 +395,8 @@ fn is_number(word: &str) -> bool {
 }
 
 /// Every amount the words can mean, in base units of `token`: each number as said; a number
-/// before "цент…" / "cent…" as hundredths; and "X доллар… Y цент…" as X + Y/100.
+/// before "цент…" / "cent…" as hundredths; and "X доллар… Y цент…" (in English also
+/// "X dollars Y") as X + Y/100.
 fn heard_amounts(words: &[String], token: Token) -> Vec<alloy_primitives::U256> {
     let parse = |word: &str| {
         TokenAmount::parse(token, &word.replace(',', "."))
@@ -424,7 +425,15 @@ fn heard_amounts(words: &[String], token: Token) -> Vec<alloy_primitives::U256> 
         } else {
             heard.push(value);
         }
-        if is_dollars(words.get(index + 1)) && is_cents(words.get(index + 3)) {
+        // "2 доллара 50 центов", and in English also "2 dollars 50": cents after dollars.
+        let two_digit =
+            |word: &&String| word.len() <= 2 && word.bytes().all(|b| b.is_ascii_digit());
+        let cents_follow = is_cents(words.get(index + 3))
+            || (words.get(index + 2).is_some_and(|next| two_digit(&next))
+                && !words
+                    .get(index + 3)
+                    .is_some_and(|unit| ONE_UNIT.iter().any(|one| unit.starts_with(one))));
+        if is_dollars(words.get(index + 1)) && cents_follow {
             if let Some(cents) = words
                 .get(index + 2)
                 .filter(|next| is_number(next))
@@ -456,6 +465,17 @@ pub fn buy_without_payment(transcript: &str) -> bool {
     else {
         return false;
     };
+    // "buy 10 dollars of ether": the amount paid comes first.
+    let paid_first = words[verb..].windows(3).any(|w| {
+        (w[0].bytes().any(|b| b.is_ascii_digit()) || says_a_number(&w[0]))
+            && ["dollar", "buck", "usdc"]
+                .iter()
+                .any(|unit| w[1].starts_with(unit))
+            && w[2] == "of"
+    });
+    if paid_first {
+        return false;
+    }
     let Some(pay) = words[verb..]
         .iter()
         .position(|word| PAY_WITH.contains(&word.as_str()))
@@ -617,6 +637,19 @@ mod amount_check_tests {
             &swap("50"),
             "переведи 50 центов"
         ));
+        // English "2 dollars 50" is 2.50; a hundred after dollars is not cents.
+        assert!(amount_agrees_with_transcript(
+            &swap("2.5"),
+            "send 2 dollars 50 to vitalik"
+        ));
+        assert!(!amount_agrees_with_transcript(
+            &swap("2.5"),
+            "send 2 dollars 500 to vitalik"
+        ));
+        assert!(!amount_agrees_with_transcript(
+            &swap("2.5"),
+            "swap 2 dollars 50 dollars"
+        ));
     }
 
     #[test]
@@ -631,6 +664,9 @@ mod amount_check_tests {
         assert!(!buy_without_payment("купи эфир на доллар"));
         assert!(!buy_without_payment("Свапни 1 доллар на эфир"));
         assert!(!buy_without_payment("Продай 0.01 эфира"));
+        assert!(!buy_without_payment("buy 10 dollars of ether"));
+        assert!(!buy_without_payment("buy ether with 5 dollars"));
+        assert!(buy_without_payment("buy some ether"));
     }
 
     #[test]

@@ -234,6 +234,9 @@ pub struct SettingsArgs {
     /// Set the interface language: `en` or `ru`.
     #[arg(long)]
     pub locale: Option<String>,
+    /// Language of spoken commands, which picks the local speech model: `auto`, `ru` or `en`.
+    #[arg(long)]
+    pub speech_language: Option<String>,
     /// Preferred microphone name (case-insensitive substring).
     #[arg(long)]
     pub voice_device: Option<String>,
