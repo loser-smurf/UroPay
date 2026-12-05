@@ -1,478 +1,383 @@
 # UroPay
 
-Локальный голосовой DeFi-агент для macOS на Rust. Нажатие `⌃⌥U` → команда голосом
-(«переведи десять USDC…») → карточка операции с реальными параметрами → подтверждение
-Touch ID → подпись локальным кошельком → транзакция в Ethereum Sepolia.
+**English** · [Русский](README.ru.md)
 
-**Принцип:** Gemini понимает команду, Rust проверяет и планирует, пользователь подтверждает,
-кошелёк подписывает. Ни сервера, ни открытых портов, ни ключей на диске в открытом виде.
-Только Sepolia и только тестовые средства.
+**A local voice DeFi agent for macOS, written in Rust.** You say “Uro, send Vitalik 10
+dollars”. UroPay understands the command, builds a transaction plan and shows a card. After
+Touch ID it signs with a local key and sends the transaction to **Ethereum Sepolia**.
+Supported: ETH/USDC transfers and Uniswap v3 swaps.
 
-## Статус
+> Gemini understands the command, Rust checks and plans it, a person confirms, the wallet
+> signs. No server, no open ports, keys only in the Keychain. Sepolia only (chain ID
+> `11155111`), test funds only.
 
-3-дневный хакатон, активная разработка. Честно на сейчас:
+## Contents
 
-| Готово | В работе | Не начато |
-|---|---|---|
-| Фундамент (типы, конфиг, ошибки, логирование, документация); импорт ключа в Keychain; публичный адрес и сверка; изоляция `signer`; `zeroize`; RPC-клиент Sepolia с проверкой chain ID, балансами, nonce и EIP-1559; планирование переводов USDC/ETH; котировки ETH/USDC через QuoterV2, план свапа SwapRouter02 и симуляция; Policy Engine, лимиты и резервы, журнал, EIP-1559-подпись, отправка и receipt; строгий Intent Engine, локальная адресная книга, ENS | Живой прогон Touch ID и реальных транзакций (4.4/4.11); живая запись с микрофона и Gemini (6.8); графическое окно, menu bar, `⌃⌥U`, installer (7.2/7.3/7.9/7.10 P1) | Vosk wake word (6.6, P1) |
+- [Features](#features)
+- [What it looks like](#what-it-looks-like)
+- [Architecture](#architecture)
+- [Security](#security)
+- [Install and run](#install-and-run)
+- [CLI commands](#cli-commands)
+- [Settings](#settings)
+- [Real transactions](#real-transactions-sepolia)
+- [Tests and measurements](#tests-and-measurements)
+- [Limitations](#limitations)
+- [Documentation](#documentation)
 
-Бинарник читает конфигурацию, умеет read-only команды (`check`, `balance`, `plan`, `quote`)
-и проводит реальные переводы и свапы через `send`/`swap` — только после карточки с
-параметрами, ввода `yes` и Touch ID. Ключ лежит только в Keychain и читается только
-системным промптом; отмена промпта не подписывает и не тратит лимит.
-Реальный перевод и свап в Sepolia (4.11) ещё не выполнялись: это делает разработчик
-на своей машине с тестовым ключом. Хеши появятся в журнале после первого прогона.
-Живой статус — [ROADMAP.md](ROADMAP.md), история — [docs/DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md).
+## Features
 
-## Требования
+| Feature | How |
+|---|---|
+| Voice activation | The wake word «Уро» (“Uro”) is recognized locally by Vosk; sound before it never leaves the Mac |
+| Speech recognition | On the Mac: Apple Speech on-device, with Vosk as an independent second reading; Russian and English |
+| Understanding | Gemini receives the text, the second reading and the recording of the command, and answers strict JSON against a schema |
+| Transfers | ETH and USDC to an address, an ENS name or a contact from the local address book |
+| Swaps | ETH ↔ USDC through Uniswap v3: QuoterV2 quote, SwapRouter02, slippage, approve |
+| Balance | “Show my balance”: portfolio from the cache, refreshed in the background |
+| Limits | In dollars, per operation and per day, separately for transfers and swaps; reserved before confirmation |
+| Confirmation | A card with the real parameters, then Touch ID for every signature |
+| Interface | Menu bar icon, a panel above all windows, a tabbed settings window; English and Russian |
 
-- macOS (проект только под неё), Rust 1.85+ с `rustfmt` и `clippy` — их подтянет
-  `rustup` по [`rust-toolchain.toml`](rust-toolchain.toml).
-- Xcode Command Line Tools (`xcode-select --install`) — для системных фреймворков.
+## What it looks like
 
-## Сборка и запуск
+1. **“Uro”**: a “Listening” panel appears at the top of the screen.
+2. **“Send Vitalik ten dollars”**: the recording ends after 2 s of silence.
+3. The panel shows a card: network, token, amount, recipient with address, fee, limits. A
+   swap also shows the quote and the minimum received after slippage.
+4. **“Confirm”** (or Enter) → **Touch ID** → sent → hash and an Etherscan link. Esc or
+   “Cancel” sends nothing.
+
+The command starts with the word “Uro”. The same path runs in a terminal: `uropay app` (card →
+`yes` → Touch ID).
+
+## Architecture
+
+### Components and trust boundaries
+
+```mermaid
+flowchart LR
+    subgraph mic["voice-listener (separate process, no keys)"]
+        WAKE["“Uro” — Vosk"]
+        REC["Command recording<br/>3 s / 2 s silence / 15 s"]
+        VOSK["Vosk: second reading"]
+    end
+
+    subgraph app["uropay (main process)"]
+        APPLE["Apple Speech on-device<br/>(uropay-speech helper)"]
+        READ["voice::reading<br/>command text"]
+        ASK["voice::ask<br/>Gemini request"]
+        INTENT["uropay-intent<br/>strict JSON parsing"]
+        RESOLVE["Recipient: address,<br/>contact or ENS"]
+        PLAN["Planner<br/>transfer / Uniswap"]
+        POLICY["uropay-policy<br/>limits, reserves, journal"]
+        CARD["Card and<br/>confirmation"]
+        SIGNER["uropay-signer<br/>Keychain key + Touch ID"]
+    end
+
+    GEMINI[("Gemini API")]
+    RPC[("Sepolia RPC")]
+
+    WAKE --> REC --> VOSK
+    REC -- "WAV over stdout (URP1)" --> APPLE
+    VOSK -- "text" --> READ
+    APPLE --> READ --> ASK
+    ASK -- "text + recording + contact names" --> GEMINI
+    GEMINI -- "JSON" --> INTENT --> RESOLVE --> PLAN --> POLICY --> CARD --> SIGNER
+    PLAN <--> RPC
+    SIGNER -- "signed transaction" --> RPC
+```
+
+- **The microphone is a separate process**, `voice-listener`. It has no key, no Keychain, no
+  RPC and no signer. If compromised, it can produce sound, but it cannot sign anything.
+- **Gemini sees** the command text, the recording of the command and the contact names. It
+  **does not see** keys, addresses, balances or the RPC URL. The model never builds calldata
+  and never signs.
+- **Only `uropay-signer` sees the key.** It is read from the Keychain through Touch ID, only
+  to sign a specific plan, and is wiped from memory afterwards (`zeroize`).
+
+### One command, end to end
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant L as voice-listener
+    participant A as uropay
+    participant G as Gemini
+    participant C as Sepolia
+    participant K as Keychain
+
+    U->>L: “Uro” … “send Vitalik 10 dollars”
+    L->>A: WAV recording + Vosk text
+    A->>A: Apple Speech → text, checked against Vosk
+    A->>G: text, second reading, recording, contact names
+    G-->>A: {"action":"transfer","recipient":"Vitalik","token":"USDC","amount":"10"}
+    A->>A: strict parsing, amount-token check
+    A->>C: balance, nonce, fees (ENS when needed)
+    A->>A: plan and limits, reserve
+    A->>U: card
+    U->>A: “Confirm”
+    A->>A: re-check under lock
+    A->>K: key (Touch ID)
+    A->>C: eth_sendRawTransaction
+    C-->>A: receipt status = 1
+    A->>U: “Done”, hash and Etherscan link
+```
+
+### Crates
+
+```mermaid
+flowchart TD
+    APP["apps/uropay"] --> SIGNER["uropay-signer"]
+    APP --> INTENT["uropay-intent"]
+    APP --> VOICE["uropay-voice"]
+    APP --> UNI["uropay-uniswap"]
+    APP --> POL["uropay-policy"]
+    APP --> PORT["uropay-portfolio"]
+    APP --> CHAIN["uropay-chain"]
+    LIS["apps/voice-listener"] --> VOICE
+    UNI --> CHAIN
+    POL --> CHAIN
+    PORT --> CHAIN
+    CHAIN --> CORE["uropay-core"]
+    SIGNER --> CORE
+    INTENT --> CORE
+    UNI --> CORE
+    POL --> CORE
+    PORT --> CORE
+    LIS --> CORE
+```
+
+| Crate | Responsibility |
+|---|---|
+| `uropay-core` | Types and money as integers (cents, base units), the Sepolia network, config, errors with exit codes, scrubbing of external text, safe file writes (`0600`, atomic). No network, keys or UI |
+| `uropay-signer` | The only place with the private key: import (hex or BIP-39), Keychain with `USER_PRESENCE`, EIP-1559 signing |
+| `uropay-chain` | Sepolia JSON-RPC with a chain ID check, balances, nonce, fees, ERC-20, ENS, receipts |
+| `uropay-uniswap` | Route, QuoterV2 quote, SwapRouter02 swap plan, approve, simulation |
+| `uropay-policy` | Dollar limits and reserves (`limits.json`, `swap_limits.json`), operation journal (`operations.json`) |
+| `uropay-intent` | Gemini request, strict answer parsing, address book, normalization of numbers and words (“izer” → ether) |
+| `uropay-voice` | One-command recording (integer VAD), `URP1` IPC frames, WAV, Vosk vocabulary, the “Uro” wake word |
+| `uropay-portfolio` | ETH/USDC portfolio cache with its age and a background refresh |
+| `apps/uropay` | CLI, operation flow (`flow`), voice path (`voice/`), menu bar, panel and settings window (`menubar/`) |
+| `apps/voice-listener` | Microphone (CPAL), Vosk, the “Uro” wake word; a separate process with no access to the key |
+| `apps/uropay-speech` | Swift helper: Apple Speech on-device, WAV over stdin, JSON with alternatives |
+
+Dependencies point from the edges to the core. `uropay-intent` does not depend on `signer`,
+`chain`, `uniswap` or `policy`, and `uropay-voice` does not depend on `signer`. Tests check
+this against the manifests.
+
+### The app's voice module (`apps/uropay/src/voice/`)
+
+| File | What it does |
+|---|---|
+| `mod.rs` | Starts the listener, sends `start`/`cancel`, collects frames; the `voice` and `intent` commands |
+| `reading.rs` | Command text on the Mac: Apple Speech starts right after the recording, the reading confirmed by Vosk is chosen, names and an “ether” Apple lost are restored |
+| `ask.rs` | One Gemini request with the text, the second reading and the recording; a text-only fallback; model choice |
+| `checks.rs` | Local checks of the answer: an amount tied to the other token; a purchase with no payment named |
+
+## Security
+
+Five rules that matter more than speed:
+
+1. **Sepolia only.** The chain ID is checked on every connection. Another network is refused,
+   never “fixed”.
+2. **Keys only in the macOS Keychain.** Never in the config, logs, CLI arguments, prompts or
+   `Debug` output.
+3. **No plan, no signature.** Touch ID is required for every transfer and swap. Cancelling
+   Touch ID signs nothing and spends no limit.
+4. **Money is integers only**: dollars in cents, tokens in base units. No `f32`/`f64`.
+5. **Success means a receipt with `status = 1`.** No answer means `Pending`. A known hash is
+   checked first, so a payment is never created twice.
+
+Checked before signing:
+- contract allowlist: USDC, WETH9, SwapRouter02, QuoterV2;
+- token balance and ETH for gas, nonce, fee cap;
+- per-operation and daily limits (with reserves);
+- the plan’s lifetime (5 minutes) and replay protection for its ID;
+- an ENS name is re-resolved under a lock; if the address changed, a new confirmation is
+  needed.
+
+More: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and the [ADRs](docs/decisions/README.md).
+
+## Install and run
+
+**Requirements:**
+- macOS;
+- Rust stable with `rustfmt` and `clippy` (installed from
+  [`rust-toolchain.toml`](rust-toolchain.toml));
+- Xcode Command Line Tools;
+- for the keys, an Apple development provisioning profile for `com.uropay.app`
+  ([ADR 0016](docs/decisions/)).
 
 ```bash
-cargo build --workspace      # собрать
-cargo run -q                 # напечатать конфигурацию и выйти
-cargo run -q -- --version    # uropay 0.1.0
+./scripts/run.sh              # build, sign, download Vosk on first run, menu bar icon
+NO_BUILD=1 ./scripts/run.sh   # restart without rebuilding
+NO_WAKE=1 ./scripts/run.sh    # without Vosk and the “Uro” wake word
+```
 
-cargo run -q -- check        # подключиться к RPC и перечитать chain ID
-cargo run -q -- balance      # ETH/USDC балансы и nonce сохранённого адреса
-cargo run -q -- quote --amount 1   # котировка 1 ETH → USDC через QuoterV2
+First run:
+1. The “U” icon in the menu bar → **“Settings and keys…”**.
+2. **Keys:** paste the private key of a test wallet or a seed phrase, then a Gemini API key.
+3. **General:** check the network and RPC. Without your own URL the public PublicNode node is
+   used.
+4. Say **“Uro”** and a command.
 
-cargo run -q -- send --to 0x… --amount 10          # перевод USDC: карточка → yes → Touch ID
-cargo run -q -- send --ens vitalik.eth --amount 10 # то же по ENS-имени, сверка перед подписью
-cargo run -q -- swap --amount 0.01                 # ETH → USDC: карточка → yes → Touch ID
+Why a signed bundle is needed: macOS gives Keychain items protected by Touch ID only to a
+signed app. A binary from `cargo build` is signed ad hoc and gets error `-34018`. The CLI
+with the same Keychain access is `target/UroPay.app/Contents/MacOS/uropay <command>`.
 
-cargo run -q -- contacts --add Мария --address 0x…   # локальная адресная книга
-cargo run -q -- contacts --list
-cargo run -q -- contacts --import-macos              # opt-in: имена + 0x-адрес или имя.eth из заметки/ссылки
-cargo run -q -- portfolio                            # кеш сразу, возраст и stale
-cargo run -q -- portfolio --refresh                  # фоновое обновление с Sepolia
-cargo run -q -- tokens --list                        # встроенные и добавленные токены
-cargo run -q -- tokens --add 0x<contract>            # проверка контракта; риск unverified
-cargo run -q -- wallet --import-mnemonic             # BIP-39 из stdin, путь по умолчанию
-cargo run -q -- intent --response answer.json        # офлайн: валидация ответа модели → план
-cargo run -q -- voice --list-devices                 # микрофоны (без записи)
-cargo run -q -- voice --record-only                  # одна команда с микрофона, без Gemini
-cargo run -q -- voice                                # команда → Gemini → проверенный план
-cargo run -q -- app                                  # слушает → карточка → yes → Touch ID → receipt
-cargo run -q -- app --response docs/demo/transfer-usdc.json   # то же без микрофона и Gemini
-cargo run -q -- settings                             # RPC, slippage, лимиты, locale, наличие ключей
-cargo run -q -- menubar                              # значок в строке меню → окно настроек и ключей
+Checks before every checkpoint:
 
+```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace       # 335 тестов, без сети, без Keychain и без микрофона
-cargo test -p uropay-signer --test keychain_live -- --ignored   # явно: реальный Keychain + Touch ID
+VOSK_LIB_DIR=$PWD/target/vosk/lib cargo clippy -p voice-listener --features wake --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-Текущий вывод `cargo run` (без файла конфигурации):
-
-```
-UroPay 0.1.0 — bootstrap build.
-Network: Ethereum Sepolia (chain id 11155111)
-Slippage: 100 bps
-Limits: per payment $15.00 / per day $50.00
-RPC:       default (PublicNode, public Sepolia node)
-Read-only: `uropay check` verifies the endpoint, `uropay balance` reads balances.
-Wallet, voice and transactions are not wired up yet.
-```
-
-Логи: `RUST_LOG` (по умолчанию `info`), вывод в **stderr**, чтобы stdout оставался чистым
-каналом для CLI и будущего IPC.
-
-## Конфигурация
-
-`~/Library/Application Support/UroPay/config.json`: каталог `0700`, файл `0600`. Права шире —
-сужаются при загрузке; сузить не удалось — загрузка падает.
-
-```json
-{
-  "version": 1,
-  "chain_id": 11155111,
-  "locale": "en",
-  "slippage_bps": 100,
-  "limits": { "per_payment_cents": 1500, "daily_cents": 5000 },
-  "rpc_url": null
-}
-```
-
-| Поле | По умолчанию | Ограничения |
-|---|---|---|
-| `version` | `1` | другая версия — отказ |
-| `chain_id` | `11155111` | другое значение — отказ, не «исправление» |
-| `locale` | `"en"` | `"en"` или `"ru"` |
-| `slippage_bps` | `100` (1%) | `1..=500`; `0` отклоняется — такой свап ревертится |
-| `limits.per_payment_cents` | `1500` ($15) | `> 0` и `<= daily_cents` |
-| `limits.daily_cents` | `5000` ($50) | `>= per_payment_cents` |
-| `swap_limits.per_swap_cents` | `5000` ($50) | лимит одного обмена; `> 0` и `<= swap_limits.daily_cents` |
-| `swap_limits.daily_cents` | `20000` ($200) | дневной лимит обменов; свой учёт в `swap_limits.json` |
-| `rpc_url` | `null` → `https://ethereum-sepolia-rpc.publicnode.com` | только `https://` или loopback; креденшелы в URL отклоняются; без своего URL — публичный узел PublicNode (chain ID всё равно проверяется) |
-
-Файла нет — нормальный первый запуск: дефолты, файл не создаётся. Дефолты $15/$50 согласованы
-с демо-переводом $10: демонстрация обязана проходить на чистой конфигурации. **Секретов в конфиге
-нет:** ключ и Gemini API key — в Keychain, RPC-URL с ключом в пути — тоже.
-
-## Подписанное приложение (нужно для ключей)
-
-Ключи хранятся в Keychain под Touch ID; macOS пускает к таким элементам только подписанное
-приложение. Бинарь из `cargo build` подписан ad-hoc и получает
-`security framework status -34018`. Поэтому для работы с ключами:
-
-Одной командой (сборка, подпись, перезапуск значка, сводка настроек):
+## CLI commands
 
 ```bash
-./scripts/run.sh              # значок в строке меню; ключи и микрофон — «Настройки и ключи…»
-./scripts/run.sh app          # голосовой агент в терминале: карточка → yes → Touch ID → отправка
-NO_BUILD=1 ./scripts/run.sh   # перезапуск без пересборки
-./scripts/eval_intent.sh      # проверка понимания: 39 фраз голосом Milena → Gemini → разбор (без плана и подписи)
-VOICE=Daniel PHRASES=scripts/eval/phrases_en.tsv ./scripts/eval_intent.sh   # 40 английских фраз
-target/UroPay.app/Contents/MacOS/uropay intent --audio cmd.wav --local-only   # что распознано на Mac, без Gemini
-./scripts/eval_local.sh scripts/eval/money_en.tsv   # замер переводов и свапов голосом macOS, без Gemini
+uropay check                         # connect to the RPC and check the chain ID
+uropay balance                       # ETH/USDC balances and nonce
+uropay portfolio [--refresh]         # portfolio cache; background refresh
+uropay quote --amount 1              # quote 1 ETH → USDC (QuoterV2)
+
+uropay send --to 0x… --amount 10     # USDC transfer: card → yes → Touch ID
+uropay send --ens vitalik.eth --amount 10
+uropay swap --amount 0.01            # ETH → USDC: card → yes → Touch ID
+
+uropay app                           # voice → card → yes → Touch ID → receipt
+uropay app --response docs/demo/transfer-usdc.json   # the same without a microphone or Gemini
+uropay voice                         # one voice command → checked plan, no signature
+uropay voice --record-only           # test the recording without Gemini
+uropay voice --list-devices          # microphones
+uropay intent --audio cmd.wav        # understand a recording: Mac + Gemini, no plan
+uropay intent --audio cmd.wav --local-only   # recognition on the Mac only
+uropay intent --text "send vitalik 10 dollars"
+uropay intent --response answer.json # offline check of the strict parser
+
+uropay contacts --add Vitalik --address vitalik.eth
+uropay contacts --list | --import-macos
+uropay tokens --list | --add 0x<contract>
+uropay wallet --import-mnemonic      # phrase from stdin, echo off
+uropay settings                      # show and change settings
+uropay menubar [--window]            # menu bar icon / settings window
 ```
 
-### Голосовой вызов «Уро»
+Exit codes:
+- `1` — system (config, files, platform);
+- `2` — financial (amounts, limits, slippage);
+- `3` — security (foreign network, address, key, plan);
+- `4` — network (RPC, Gemini).
 
-`./scripts/run.sh` при первом запуске скачивает Vosk 0.3.42 и малые русскую и английскую модели
-(~90 и ~70 МБ на диске, SHA-256 закреплены в `scripts/fetch_vosk.sh`, модели — в `~/Library/Application
-Support/UroPay/models/`). Значок держит фоновый `voice-listener --wake-model`:
+Messages never repeat the input and never contain keys. External text is scrubbed: URLs, long
+hex and `key=` values are cut out.
 
-1. Скажите «Уро» (модель слышит его как «ура»; вызов — только первым словом фразы).
-2. Сверху появляется плашка «Слушаю» — произнесите команду: «переведи виталику 10 долларов».
-3. Плашка показывает, как команда понята, и карточку операции (произнесённая фраза не
-   показывается) → «Подтвердить» (или Enter) → Touch ID → отправка → хеш и ссылка на Etherscan. Esc / «Отмена» — ничего не
-   уходит. Пока транзакция отправляется, плашка сжата в маленькую капсулу сверху по центру
-   («Транзакция выполняется…», без кнопки закрытия).
+## Settings
 
-Звук до «Уро» распознаётся локально и никуда не уходит; в Gemini попадает только команда — текст и её запись (ADR 0032).
-Ключ Gemini читается без Touch ID, отпечаток нужен только для подписи (ADR 0017). Пункт меню
-«Слушать «Уро»» выключает микрофон. Пока он включён, macOS показывает оранжевую точку; с
-AirPods гарнитура всё это время в режиме разговора — выберите встроенный микрофон в
-настройках, если это мешает. Ключ Gemini, сохранённый до этого изменения, удалите и
-сохраните заново, иначе он по-прежнему будет спрашивать Touch ID. `NO_WAKE=1
-./scripts/run.sh` собирает без Vosk.
+**The settings window** has tabs:
 
-По шагам:
-
-```bash
-./scripts/build_app.sh        # target/UroPay.app, подпись Apple Development + профиль
-open target/UroPay.app        # значок в строке меню, без Dock-иконки
-target/UroPay.app/Contents/MacOS/uropay balance   # CLI с тем же доступом к Keychain
-```
-
-Один раз нужен macOS development provisioning profile для `com.uropay.app` (или `TEAM.*`),
-включающий этот Mac: в Xcode создать macOS App с этим bundle identifier, Signing →
-«Automatically manage signing», собрать один раз. Скрипт найдёт профиль сам или возьмёт
-`PROFILE=/путь/к.provisionprofile`. См. ADR 0016.
-
-## Строка меню и окно настроек
-
-```bash
-cargo run -q -- menubar
-```
-
-Значок «U» появляется в строке меню рядом с индикатором раскладки, без Dock-иконки; второй
-запуск ничего не добавляет. Пункт «Настройки и ключи…» открывает окно (отдельный процесс,
-закрывается вместе с окном):
-
-Окно разбито на вкладки:
-
-- **Основные** — состояние (сеть, кошелёк, ключ Gemini, RPC); язык интерфейса (сохраняется
-  сразу); RPC-URL Sepolia (маскируется, обратно не показывается; «Удалить RPC» — вернуть
-  публичный узел).
-- **Ключи** — ключ кошелька: приватный ключ (hex) или сид-фраза + путь деривации, через
-  `wallet::import`: Keychain-item с Touch ID для подписи, сверка адреса, `wallet.json`; если
-  кошелёк есть — «Заменить кошелёк…» с показом нового адреса (ADR 0024). Окно никогда не
-  спрашивает Touch ID: он нужен только для подтверждения перевода или обмена. Ключ Gemini —
-  в Keychain (`com.uropay.gemini`); удаление с подтверждением.
-- **Голос** — язык команд и модели речи; микрофон (сохраняется сразу); «Проверить
-  микрофон» — одна команда, длительность и уровни, без Gemini; «Распознать команду» — одна
-  команда → «Понято как: …» (фраза не показывается), ничего не планируется и не
-  подписывается; звук (озвучивать статусы, приглушать во время записи); модель Gemini.
-- **Контакты** — список, добавление, импорт из «Контактов» macOS.
-- **Лимиты** — переводы (за платёж, в сутки), обмены (за обмен, в сутки) и проскальзывание;
-  доллары разбираются в целые центы; «Сохранить лимиты».
-
-Ключ кошелька окно только записывает — не читает и не показывает; ключ Gemini читается
-лишь при распознавании, внутри общего голосового пути. Окно ничем не подписывает: операции
-по-прежнему через `uropay app` (ADR 0011, 0013, 0014). После вставки ключа
-очистите буфер обмена: он вне контроля приложения.
-
-## Импорт ключа (вручную)
-
-Ключ кладётся в Keychain только кодом `uropay_signer::wallet::import` — он создаёт item
-`com.uropay.wallet` / `default` с `SecAccessControl::USER_PRESENCE` и
-`AccessibleWhenPasscodeSetThisDeviceOnly`, проверяет адрес и пишет `wallet.json`:
-
-```rust
-let store = uropay_signer::macos::MacKeychain::new();
-let state = uropay_signer::StateFile::default_path()?;
-let key = uropay_signer::WalletKey::parse(&key_hex)?;   // ввод скрытый, не из argv/env/файла
-uropay_signer::wallet::import(&store, &state, &key)?;   // ключ стирается при дропе
-```
-
-`security add-generic-password` не подходит: без `SecAccessControl` macOS отдаст ключ без
-Touch ID, и пункт 4.4 не будет выполнен по-настоящему. Ключ никогда не попадает в аргументы
-CLI, переменные окружения, файлы и логи; в чат его присылать не нужно.
-
-## Голос в план
-
-`uropay intent` — единственный вход от модели. Поток односторонний:
-
-1. берётся **одна** команда: WAV (16 бит PCM), распознанный **на Mac** локальной моделью
-   Vosk (`--audio`), или сразу текст (`--text`); числительные переводятся в цифры локально;
-2. в Gemini уходит только этот текст, имена контактов и фиксированная инструкция — ни аудио,
-   ни ключей, ни адресов, ни балансов, ни RPC-URL (ADR 0026). Сумма из ответа сверяется с
-   цифрами локального текста. Текст никуда не пишется;
-3. ответ разбирает `uropay_intent::Intent::from_model_json` — вручную, без доверия:
-   только `transfer`/`swap`, только известные поля, только строковые десятичные суммы,
-   только ETH/USDC, известные длины и диапазоны; неизвестное действие, лишнее поле,
-   `null`, число вместо строки, markdown вокруг JSON и битый адрес отклоняются;
-4. получатель разрешается **локально**: адрес из команды (с EIP-55), запись в
-   `contacts.json` (совпадение без учёта регистра) или ENS в Sepolia. Несколько
-   совпадений → выбор, ни одного → отказ: адрес не угадывается;
-5. валидированное намерение идёт в тот же планировщик: `plan_transfer` или
-   `quote` + `plan_swap`. Модель не формирует calldata, не запускает shell и не вызывает
-   signer — у крейта `uropay-intent` нет зависимостей на `signer`, `chain`, `uniswap`
-   и `policy`, это проверяется тестом.
-
-Перед подписью ENS-имя перепроверяется под lock: смена адреса — `EnsChanged` и новое
-подтверждение, а не тихая переадресация. Простое разрешение ENS не считается выполнением
-условий ENS-номинации.
-
-```bash
-uropay intent --audio command.wav            # распознаётся на Mac, в Gemini — текст и запись
-uropay intent --text "переведи виталику десять долларов"
-uropay intent --response answer.json         # без сети и без ключа: проверка строгого разбора
-```
-
-Ключ Gemini: item `com.uropay.gemini` / `api-key` в Keychain, в аргументах, env, файлах и
-логах его нет. Без команды и без сохранённого ответа команда отказывает, а не догадывается.
-
-## Голос
-
-`uropay voice` спавнит отдельный процесс `voice-listener` (этап 6.4): микрофон — самый
-недоверенный вход, поэтому он живёт без ключа, без Keychain, без signer и без RPC. Если
-listener скомпрометирован, он может произвести аудио; подписать он не может.
-
-- Активация явная: приложение пишет `start` в stdin listener'а. Без `start` записи нет.
-- Границы одной команды: 3 с до начала речи (`timeout`, аудио нет), 2 с тишины после
-  речи (`silence`; конец фразы тише начала и тоже считается речью), жёсткий предел 15 с (`truncated`, аудио сохраняется обрезанным).
-  Отмена (`cancel`) выбрасывает сэмплы и ничего не отправляет.
-- Канал: stdin — `start`/`cancel`/`quit`, stdout — только кадры `URP1` (JSON-события и
-  `i16`-аудио с явной длиной), stderr — логи. Единственный текст — `text` записанной
-  команды в событии `done`.
-- Речь в текст — только на Mac. Текст команды даёт распознаватель Apple на устройстве
-  (хелпер `uropay-speech` в бандле, подсказки — имена контактов; разрешение «Распознавание
-  речи» спрашивается один раз), а сумма из ответа Gemini должна совпасть с ним и не
-  противоречить независимому прочтению Vosk: если Vosk услышал другое число — «повторите
-  команду» (ADR 0030, 0031). Из вариантов Apple берётся тот, чьи числа подтверждает Vosk; имена контактов, записанные с
-  ошибкой («vitali», «vita like»), восстанавливаются. В окне и на плашке видно, кто
-  распознал текст (Apple или Vosk). Без Apple (сборка без
-  бандла, нет разрешения) работает одна Vosk:
-  listener с `--speech-model` распознаёт команду моделями Vosk
-  `vosk-model-small-ru-0.22` (та же, что для «Уро») и `vosk-model-small-en-us-0.15`; берётся
-  текст с большей средней уверенностью слов, так что команды можно говорить по-русски и
-  по-английски («send ten dollars to vitalik»). Русская команда распознаётся ещё раз
-  по словарю команды с именами контактов (слушателю передаются только имена): так
-  «виталику» не превращается в «это легко». Сумма из словаря не берётся; если два прочтения
-  слышат разные числа, команда отклоняется («повторите команду», ADR 0028). В Gemini уходят текст и запись
-  команды (ADR 0032): модель слышит имена и глаголы, которые искажают локальные
-  распознаватели; сумма всё равно сверяется с текстом с Mac. Ответ проходит тот же строгий
-  разбор, что и в `uropay intent`. Запись не сохраняется; звук до «Уро» и вне команды не
-  покидает Mac. Без модели (`scripts/fetch_vosk.sh`) команда не распознаётся.
-
-```bash
-uropay voice --list-devices     # имена микрофонов
-uropay voice --record-only      # проверить запись без Gemini и без плана
-uropay voice                    # одна команда → проверенный план, без подписи
-```
-
-Разрешение macOS на микрофон выдаётся системе один раз (TCC, `NSMicrophoneUsageDescription`
-в `Info.plist` бандла). Для `cargo run` промпт относится к терминалу; для собранного
-приложения — к нему самому. Отказ в доступе — `VoiceUnavailable` и понятное сообщение.
-Vosk для wake word «Уро»/«Юро»/«Uro» — P1, не подключён: ложных активаций без wake word
-нет по построению, потому что запись начинается только по `start`.
-
-## Окно операции (MVP)
-
-Один механизм авторизации для всех режимов (7.1): `app`, `voice` и будущие кнопки идут
-через `flow::send_transfer` / `flow::send_swap`, и второго пути к signer нет — это
-проверяется тестом. `uropay app` — минимальный доверенный экран в терминале (7.4–7.7):
-
-1. «Слушаю…» → запись одной команды; Ctrl-C отправляет `cancel` и ничего не подписывает;
-2. строгий разбор ответа модели и локальное разрешение получателя (адрес, книга, ENS);
-3. карточка: сеть, активы, суммы, получатель, котировка, проскальзывание, комиссии,
-   approve, результат проверок — с `yes` и Touch ID, привязанным к этому плану;
-4. статус: `Confirmed` с номером блока, хешем и ссылкой на Sepolia explorer, либо честный
-   `Pending` без повторов.
-
-`uropay settings` показывает и меняет RPC (секрет — только в файле `0600`, не печатается),
-slippage, дневной и разовый лимиты, локаль; про ключи сообщает только «present/missing»
-через `exists`, без чтения и без промпта. Микрофон — `uropay voice --list-devices`,
-контакты — `uropay contacts`.
-
-Графическое окно, menu bar, глобальная `⌃⌥U`, единственный экземпляр процесса, i18n-иконки,
-installer и mock-состояния — P1 (7.2, 7.3, 7.9, 7.10) и не блокируют демо.
-
-Полный сценарий демо, негативные проверки и измерения — [docs/DEMO.md](docs/DEMO.md).
-
-## Портфолио, контакты, токены
-
-- **Портфолио.** `portfolio.json` (`0600`, атомарная запись) хранит последний успешный
-  снимок ETH/USDC, nonce и время. `uropay portfolio` печатает кеш сразу с возрастом и
-  пометкой `устарело/stale`; `--refresh` обновляет в фоне, сохраняет только успех и при
-  ошибке оставляет прежний баланс. Голосовая команда «баланс» (`balance`) читает кеш.
-- **Контакты.** `uropay contacts --add/--edit/--rename/--remove/--list` (без флага — список); имя сравнивается
-  без учёта регистра, два совпадения → выбор, ноль → отказ. Контакт указывает на адрес `0x…`
-  или ENS-имя (`--add Виталик --address vitalik.eth`); ENS-имя разрешается при отправке и
-  перепроверяется `flow` под lock перед Touch ID. `--import-macos` и кнопка «Импорт из
-  «Контактов» macOS» в окне настроек — opt-in: JXA-скрипт читает только имя, имя без
-  фамилии, никнейм, ссылки и заметку; из них берутся только адрес `0x`+40 hex или имя `.eth`.
-  Контакт с двумя разными кошельками пропускается; имя/никнейм добавляются, только если
-  уникальны; существующие записи не перезаписываются; отказ Automation не ломает книгу. В окне
-  настроек раздел «Контакты»: список, добавление, удаление.
-- **Модель Gemini.** По умолчанию `gemini-3.1-flash-lite`, запасная при 429/5xx/404 — `gemini-3.5-flash-lite`; другая — в окне настроек или
-  `uropay settings --gemini-model <name>` (`--clear-gemini-model` — вернуть). Ошибки API
-  объясняют причину: модель недоступна, ключ отклонён, лимит запросов, ответ заблокирован.
-  Если модель не принимает JSON-режим, запрос повторяется один раз без него. Плашка и окно
-  показывают JSON, который вернула модель («Ответ Gemini (JSON)»).
-- **Имена контактов в Gemini (ADR 0018).** С голосовой командой в Gemini уходит список имён
-  из книги (без адресов, до 256), и модель отвечает именем ровно как в списке: «Отправь
-  виталику 10 долларов» → `"recipient": "Vitalik Buterin"`. Адрес берётся локально по точному
-  имени; дальше — карточка, «Подтвердить», Touch ID, перевод.
-- **Токены.** `uropay tokens --add <address>` проверяет `eth_getCode`, `symbol()`,
-  `name()`, `decimals()`, отказывает EOA, мусору, >24 decimals и коллизии с ETH/USDC.
-  Риск всегда `unverified` — комиссии, лимиты и обновляемость одним чтением не проверить;
-  «safe» не пишется. Пользовательские токены только для отображения: swap planner
-  принимает ETH/USDC.
-- **Ключ из фразы.** `uropay wallet --import-mnemonic [--derivation-path m/44'/60'/0'/0/0]`
-  читает фразу из stdin (эхо выключено), проверяет путь, производный ключ кладёт в Keychain
-  за Touch ID; фраза и seed не сохраняются и не логируются. Стандартный вектор:
-  `abandon … about` → `0x9858EfFD232B4033E47d90003D41EC34EcaEda94`.
-
-## Локализация и настройки
-
-EN/RU покрывают интерфейс, карточки, ответы, ошибки и уведомления (технические логи
-listener'а остаются английскими). `uropay settings --locale en|ru`,
-`--speech-language auto|ru|en` (язык команд: какую модель Vosk грузить; то же — «Язык
-команд» в окне настроек, ADR 0029), `--voice-device`,
-`--voice-responses on|off`, `--sound-ducking on|off`, `--slippage-bps`,
-`--per-payment-cents`, `--daily-cents`. Всё пишется в `config.json` `0600` и переживает
-перезапуск. Пользовательские лимиты могут быть только строже обязательных проверок: сеть,
-allowlist контрактов, nonce, балансы, газ и подтверждение от настроек не зависят.
-Звук приглушается на время записи и восстанавливается, если пользователь не менял
-громкость вручную; ошибка приглушения не фатальна.
-
-Партнёрские интеграции (ENSIP-25/26, ERC-8004, «governed smart account») проверены и **не
-интегрированы**: черновики, нет подтверждённых Sepolia-адресов, у governed smart account нет
-официальной спецификации. Причины — [docs/decisions/0012-partner-integrations.md](docs/decisions/0012-partner-integrations.md).
-
-## Коды выхода
-
-| Категория | Когда | Код |
-|---|---|---|
-| `security` | чужая сеть, неверный адрес или ключ, испорченный ID плана | 3 |
-| `financial` | суммы, токены, проскальзывание, лимиты | 2 |
-| `network` | RPC недоступен или отверг запрос | 4 |
-| `system` | конфиг, файлы, права, платформа | 1 |
-
-Сообщения не повторяют ввод и не содержат адресов, сумм и ключей. Внешний текст (ответ узла,
-ОС) проходит скраббинг: URL → `<endpoint>`, hex ≥32 символов → `<redacted>`, `key=`/`apikey=`/
-`token=`/`secret=` → `<redacted>`. Подробно — [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
-
-## Ограничения
-
-- **Только Sepolia** (`11155111`), только тестовые средства. Другая сеть невыразима в типе.
-- **`rpc_url` с ключом в пути не отбивается** валидацией (`https://…/v2/<KEY>` пройдёт).
-  Такой URL должен жить в Keychain — этап 2.4.
-- **Ключ — hex 32 байта secp256k1, BIP-39 нет.** Ключ хранится в Keychain
-  (`com.uropay.wallet`, `USER_PRESENCE`), читается только для подписи и стирается из памяти.
-- **Подпись и отправка только через `send`/`swap`:** ключ читается исключительно в этом
-  пути, после карточки и Touch ID. Реальный прогон 4.11 ещё не выполнялся — это делает
-  разработчик с тестовым ключом; без него хешей транзакций нет.
-- **4.4 проверено на фейке:** системное ограничение Keychain (`USER_PRESENCE`, `errSec*`)
-  реализовано и покрыто unit-тестами, но проверка на живом Keychain и железе — за
-  разработчиком: `cargo test -p uropay-signer --test keychain_live -- --ignored`.
-- **Один маршрут Uniswap** (прямой пул ETH/USDC, 1% проскальзывания). Exact output, многоэтапные
-  свапы и WETH-маршруты — P2.
-- **Голос, UI, menu bar, wake word не реализованы.** Горячая клавиша — P0, menu bar и wake word — P1.
-- Mock-режим допустим только для UI-тестов и обязан быть явно помечен; реальные транзакции им
-  не подменяются.
-
-## Путь исполнения
-
-Одна операция — один неизменяемый план и один явный ответ пользователя:
-
-1. план: сеть, отправитель, получатель, токены, суммы, контракты, calldata, потолок
-   комиссии, nonce, ID, срок жизни (5 минут);
-2. политика: Sepolia, allowlist контрактов (USDC, WETH9, SwapRouter02, QuoterV2), баланс,
-   ETH на газ, лимит на платёж и дневной лимит с резервами;
-3. карточка и ввод `yes` — всё остальное считается отменой;
-4. блокировка кошелька, повторная проверка (сеть, nonce, балансы, комиссии, срок, котировка,
-   повтор ID) и резерв на диске;
-5. чтение ключа: здесь macOS показывает Touch ID. Отмена — ошибка, подписи нет, резерв
-   освобождён;
-6. журнал (`operations.json`): ID, nonce, хеш и статус пишутся до и во время отправки;
-7. успех — только receipt со `status = 1`. Нет ответа — `Pending`: известный хеш проверяется
-   первым, новый платёж не создаётся.
-
-Лимиты и резервы — в `limits.json` (`0600`), оценка USD: USDC = $1, ETH — по котировке
-QuoterV2 того же пула, граница суток — UTC-полночь. Подробно — ADR
-[0008](docs/decisions/0008-policy-and-limits.md).
-
-## Транзакции
-
-Заполняется по факту, когда появятся реальные отправки (этапы 4.11, 8.9): хеши, ссылки на Sepolia
-explorer, суммы — только проверенные, из `docs/DEVELOPMENT_LOG.md`.
-
-| Операция | Хеш | Explorer |
-|---|---|---|
-| — | — | — |
-
-Выдуманных ссылок здесь не будет: репозиторий не должен выглядеть готовее, чем он есть.
-
-## Структура
-
-```
-Cargo.toml             # workspace: общие зависимости и lints
-crates/uropay-core/    # типы, деньги, конфиг, ошибки, скраббинг — без сети, ключей и UI
-crates/uropay-signer/  # единственное место, видящее приватный ключ (WalletKey)
-apps/uropay/           # бинарник: аргументы, логирование, отчёт об ошибке
-spikes/keychain-api/   # компиляционная проба API Keychain (отдельный workspace)
-docs/                  # ADR, журнал разработки, модель угроз, исходные задания
-```
-
-Направление зависимостей — от входа к ядру: UI и голос знают про ядро, ядро не знает ни про них,
-ни про `signer`.
-
-## Документация
-
-| Файл | О чём |
+| Tab | Contents |
 |---|---|
-| [ROADMAP.md](ROADMAP.md) | этапы P0/P1/P2, критерии готовности, 72 часа |
-| [AGENTS.md](AGENTS.md) | правила работы, стек, границы, запреты — источник истины |
-| [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | границы MVP, модель угроз, расхождения |
-| [docs/decisions/](docs/decisions/README.md) | ADR: почему решение такое и что отвергнуто |
-| [docs/DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md) | фактическая история: прогоны, дефекты, коммиты |
-| [AI_USAGE.md](AI_USAGE.md) | роль ИИ по этапам и что проверено |
-| [docs/prompts/](docs/prompts/README.md) | исходные задания разработчика |
+| General | Status (network, wallet, Gemini key, RPC), interface language, Sepolia RPC (block explorers such as etherscan are refused) |
+| Keys | Import or replace the wallet (the key is written, never read back), Gemini key |
+| Voice | Command language (Auto / RU / EN), microphone, microphone test, “Recognize a command”, sound, Gemini model |
+| Contacts | Address book: a `0x` address or ENS, import from macOS Contacts |
+| Limits | Transfers and swaps: per operation and per day, slippage |
 
-## Тестирование
+Toggles save at once, input fields with their own button.
 
-`cargo test --workspace` — 233 теста, все без сети и без Keychain: не тратят средства и не
-показывают системных промптов. Покрыто: адреса (EIP-55, нулевой получатель), деньги (парсинг по
-цифрам, переполнение 256 бит, запрет сложения разных токенов, границы `U256` и ABI-слово),
-операции (валидация, потолок проскальзывания, срок), сеть (mainnet отклоняется, hex-количества,
-calldata `balanceOf`), конфиг (round-trip, права `0700`/`0600`, чужая сеть, неизвестные поля),
-ключ (векторы `k = 1` и `k = 2`, отказ на `0`, `n`, `n + 1`, `zeroize`, `Debug` → `<redacted>`),
-хранилище (in-memory фейк с инъекцией сбоев, staging, удаление), состояние (атомарная запись,
-`0600`, нет ключа в файле), изоляция по манифестам, планирование (calldata `transfer`,
-комиссия-потолок, ETH на газ, баланс, decimals), ошибки (категории, коды, скраббинг).
-Сетевые тесты Sepolia и реальный Keychain запускаются только явно: `-- --ignored`.
+**The file** `~/Library/Application Support/UroPay/config.json` (directory `0700`, file
+`0600`, no secrets):
 
-## Лицензия
+| Field | Default | Rules |
+|---|---|---|
+| `chain_id` | `11155111` | any other value is refused |
+| `locale` | `en` | `en` / `ru` |
+| `speech_language` | `auto` | `auto` / `ru` / `en` |
+| `slippage_bps` | `100` (1 %) | `1..=500` |
+| `limits` | $15 per payment / $50 per day | per payment ≤ per day |
+| `swap_limits` | $50 per swap / $200 per day | per swap ≤ per day |
+| `rpc_url` | none → PublicNode | `https://` or loopback only, no credentials |
+| `gemini_model` | `gemini-3.1-flash-lite` | fallback on 429/5xx/404: `gemini-3.5-flash-lite` |
+
+Keys in the Keychain:
+- wallet — `com.uropay.wallet`, with Touch ID;
+- Gemini API — `com.uropay.gemini`, without Touch ID.
+
+## Real transactions (Sepolia)
+
+Sent by this app with a card and Touch ID. Each one was checked on Sepolia:
+`eth_getTransactionReceipt` returned `status = 1`.
+
+| Operation | Block | Transaction |
+|---|---|---|
+| Transfer | 12268464 | [0x6e8d…5921](https://sepolia.etherscan.io/tx/0x6e8d4275a8a7aa762703727d90232a6ff2950e87db0a6a9ee312d06493c65921) |
+| Transfer | 12272404 | [0xfc0e…d4cf](https://sepolia.etherscan.io/tx/0xfc0eb3d8ee730f13242feff936974a88bc261e9ad99ee91e089506616042d4cf) |
+| Swap | 12273157 | [0x4e0d…1cd2](https://sepolia.etherscan.io/tx/0x4e0d411cfbcfaa62768672ceb79982fa2556dfb12d7c1eb8e38e5c4210481cd2) |
+| Swap | 12273196 | [0x335b…1d29](https://sepolia.etherscan.io/tx/0x335b35c3b08ee79b18966675303c89ba2204058e6bd9343da7f2bfc6d5561d29) |
+| Transfer | 12273197 | [0xf318…55c4](https://sepolia.etherscan.io/tx/0xf3181163884634c498184a5dc6b91c6e699590c5e9d25427f870023b175c55c4) |
+| Swap | 12273405 | [0x3448…e48e](https://sepolia.etherscan.io/tx/0x344883c4415c33f7ad501082f8482a38ceca6bbed34110db2f80a737e336f48e) |
+| Swap | 12273406 | [0xb1e8…f99a](https://sepolia.etherscan.io/tx/0xb1e877825c267af236f47f82dcd49231092ed0dbbe404440893fb5791772f99a) |
+| Swap | 12273491 | [0x8989…9717](https://sepolia.etherscan.io/tx/0x8989f81bbb851e5f60e17836b3705c1e94dc80d24c48294af171334529899717) |
+| Swap | 12273492 | [0x5355…1ee9](https://sepolia.etherscan.io/tx/0x5355ed3fd0601c47a9d8f207a6a349a493a7071cb5049d7fff85661b5e161ee9) |
+
+Swap transactions include the USDC approve where one was needed. The operation journal also
+holds one failed attempt: a swap that `reverted`. Unconfirmed attempts are not listed here.
+
+## Tests and measurements
+
+- `cargo test --workspace`: **434 tests** pass, 8 more are `#[ignore]`. The tests run without
+  a network, the Keychain or a microphone; they spend no funds and show no system prompts.
+  Live checks (Keychain with Touch ID, Sepolia) run only on request: `-- --ignored`.
+- **Recognition without Gemini.** Phrases are spoken by macOS voices; the amount and the
+  recipient are checked:
+
+  ```bash
+  ./scripts/eval_local.sh scripts/eval/money_ru.tsv
+  VOICE=Daniel ./scripts/eval_local.sh scripts/eval/money_en.tsv
+  ```
+
+- **The full path with Gemini**, without a plan or signature:
+
+  ```bash
+  VOICE=Samantha PHRASES=scripts/eval/money_en.tsv ./scripts/eval_intent.sh
+  ```
+
+  Last full run with one request carrying the recording:
+  - English: 40/42 (Samantha), 40/42 (Daniel);
+  - Russian: 47/47 (Milena).
+
+  Every error was a refusal; no wrong amount or swap direction
+  ([ADR 0037](docs/decisions/0037-gemini-decides-with-recording.md)).
+
+## Limitations
+
+- Sepolia and test funds only.
+- Only ETH and USDC can be sent or swapped. Swaps use one Uniswap v3 route with exact input.
+  Tokens added by the user are display-only.
+- Voice commands use Gemini quota: without a key, or once the quota runs out, a command is
+  not understood. Typed text and `--response` work without a microphone.
+- Tested with synthesized speech (`say`). Live microphone quality depends on the microphone
+  and the room.
+- Partner integrations (ENSIP-25/26, ERC-8004, a governed smart account) were reviewed but not
+  connected ([ADR 0012](docs/decisions/0012-partner-integrations.md)).
+
+## Documentation
+
+Project documents are in Russian.
+
+| File | About |
+|---|---|
+| [AGENTS.md](AGENTS.md) | Rules, stack, boundaries, prohibitions — the source of truth |
+| [ROADMAP.md](ROADMAP.md) | P0/P1/P2 stages and done criteria |
+| [docs/decisions/](docs/decisions/README.md) | ADRs: why each decision was made, with measurements and rejected options |
+| [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | Threat model and MVP boundaries |
+| [docs/DEMO.md](docs/DEMO.md) | Demo script and negative checks |
+| [docs/prompts/](docs/prompts/README.md) | The developer’s tasks behind the changes |
+| [AI_USAGE.md](AI_USAGE.md) | Which parts were written with Claude Code and how they were checked |
+
+## License
 
 MIT.
