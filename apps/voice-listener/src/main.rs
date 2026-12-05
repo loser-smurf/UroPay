@@ -13,7 +13,7 @@
 //!   recorded command (below); nothing heard in wake mode ever leaves;
 //! - **stderr, logs**: `RUST_LOG`, default `info`. Audio and transcripts never reach a log.
 //!
-//! The command is bounded: 3 s to start speaking, 1.2 s of silence to stop, 15 s hard cap.
+//! The command is bounded: 3 s to start speaking, 2 s of silence to stop, 15 s hard cap.
 //! A cancelled command emits no audio at all.
 //!
 //! **Wake mode** (`--wake-model <dir>`, cargo feature `wake`, ADR 0017): the microphone stays
@@ -103,9 +103,17 @@ fn load_speech_model(_dir: &std::path::Path) -> Option<SpeechModel> {
 
 /// Every model that loads; a folder that does not is skipped with a warning.
 fn load_speech_models(dirs: &[std::path::PathBuf]) -> Vec<SpeechModel> {
-    dirs.iter()
+    let started = std::time::Instant::now();
+    let models: Vec<SpeechModel> = dirs
+        .iter()
         .filter_map(|dir| load_speech_model(dir))
-        .collect()
+        .collect();
+    info!(
+        models = models.len(),
+        ms = started.elapsed().as_millis(),
+        "speech models loaded"
+    );
+    models
 }
 
 /// The command text and whether its amount was heard confidently.
@@ -123,7 +131,10 @@ fn text_of(
     samples: &[i16],
     sample_rate: u32,
 ) -> Option<CommandText> {
-    let heard = wake::transcribe_best(models, names, samples, sample_rate)?;
+    let started = std::time::Instant::now();
+    let heard = wake::transcribe_best(models, names, samples, sample_rate);
+    info!(ms = started.elapsed().as_millis(), "speech to text (Vosk)");
+    let heard = heard?;
     // Which pass won and whether the amount is trusted; never the text itself.
     info!(
         vocabulary = heard.from_grammar,
@@ -380,6 +391,7 @@ fn record_one(
                 "command recorded"
             );
             write_audio(data)?;
+            emit(&json!({"event": event::RECORDED}));
             // Local speech to text of exactly this audio (ADR 0026).
             let heard = text_of(speech_model, names, data, sample_rate);
             emit(&json!({

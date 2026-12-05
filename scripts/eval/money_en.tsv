@@ -41,3 +41,11 @@ Sell zero point zero two ether for dollars	swap 0.02 ETH -> USDC
 Swap zero point zero five ether to dollars	swap 0.05 ETH -> USDC
 Exchange zero point one ether for USDC	swap 0.1 ETH -> USDC
 Convert zero point zero one ether to dollars	swap 0.01 ETH -> USDC
+# --- swaps added after the swap check (ADR 0034)
+Swap one dollar to ETH	swap 1 USDC -> ETH
+Swap two dollars into ether	swap 2 USDC -> ETH
+Swap zero point zero two ETH to USDC	swap 0.02 ETH -> USDC
+Sell zero point one ether	swap 0.1 ETH -> USDC
+Swap five USDC for ether	swap 5 USDC -> ETH
+Buy ether for three dollars	swap 3 USDC -> ETH
+Swap twenty five dollars to ether	swap 25 USDC -> ETH

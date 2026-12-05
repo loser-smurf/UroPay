@@ -345,6 +345,18 @@ pub fn normalize_dictation(text: &str) -> String {
                 continue;
             }
         }
+        // «изер», «исер», «either», «0.01 зира»: ether as it is said or misheard (ADR 0035).
+        let after_amount = words.last().is_some_and(|last| is_amount(last));
+        if let Some(ether) = ether_word(word, after_amount) {
+            words.push(ether);
+            continue;
+        }
+        // «0.02 e4 dollars»: «ether for» heard as «e4».
+        if word == "e4" && words.last().is_some_and(|last| is_amount(last)) {
+            words.push("ether".to_owned());
+            words.push("for".to_owned());
+            continue;
+        }
         // «0.02e»: Apple writes «ether» as «e» after a number.
         if let Some(amount) = word.strip_suffix('e').filter(|amount| is_amount(amount)) {
             words.push(plain_amount(amount));
@@ -378,7 +390,58 @@ pub fn normalize_dictation(text: &str) -> String {
         }
         words.push(plain_amount(word));
     }
+    // «ether 4 dollars»: «for» between the token sold and the one received, never a second
+    // amount (ADR 0034).
+    for index in 1..words.len().saturating_sub(1) {
+        let ether_before = matches!(words[index - 1].as_str(), "ether" | "either" | "eth");
+        let dollars_after = ["dollar", "usdc", "buck"]
+            .iter()
+            .any(|unit| words[index + 1].starts_with(unit));
+        if words[index] == "4" && ether_before && dollars_after {
+            words[index] = "for".to_owned();
+        }
+    }
     digits(&words.join(" "))
+}
+
+/// «ether» / «эфир» for a word that is ether said another way or misheard; the Russian
+/// ending is kept («изера» → «эфира»). The shortest, most ambiguous forms count only right
+/// after a number («0.01 зира», «0.01 eater»), where only a token can stand. `None`: any
+/// other word, left as it is.
+fn ether_word(word: &str, after_amount: bool) -> Option<String> {
+    const RUSSIAN_STEMS: [&str; 12] = [
+        "изер",
+        "исер",
+        "изэр",
+        "исэр",
+        "эзер",
+        "эсер",
+        "айзер",
+        "изир",
+        "ифир",
+        "эфер",
+        "этер",
+        "етер",
+    ];
+    const RUSSIAN_AFTER_AMOUNT: [&str; 3] = ["зир", "зер", "фир"];
+    const ENGLISH: [&str; 7] = [
+        "either", "eather", "aether", "eether", "ither", "eithers", "ethers",
+    ];
+    const ENGLISH_AFTER_AMOUNT: [&str; 3] = ["eater", "eaters", "eth's"];
+    if ENGLISH.contains(&word) || (after_amount && ENGLISH_AFTER_AMOUNT.contains(&word)) {
+        return Some("ether".to_owned());
+    }
+    let short: &[&str] = if after_amount {
+        &RUSSIAN_AFTER_AMOUNT
+    } else {
+        &[]
+    };
+    RUSSIAN_STEMS.iter().chain(short).find_map(|stem| {
+        let ending = word.strip_prefix(stem)?;
+        // Only a case ending may follow: «изера», «исером», never a longer word.
+        (ending.chars().count() <= 2 && ending.chars().all(|c| "аеуоыяим".contains(c)))
+            .then(|| format!("эфир{ending}"))
+    })
 }
 
 fn is_unit(word: &str) -> bool {
@@ -437,6 +500,37 @@ mod tests {
     use super::{digits, normalize_dictation};
 
     #[test]
+    fn ether_said_or_misheard_becomes_ether() {
+        assert_eq!(
+            normalize_dictation("продай 0.01 изера"),
+            "продай 0.01 эфира"
+        );
+        assert_eq!(
+            normalize_dictation("свапни 1 доллар на исер"),
+            "свапни 1 доллар на эфир"
+        );
+        assert_eq!(
+            normalize_dictation("поменяй изер на 5 долларов"),
+            "поменяй эфир на 5 долларов"
+        );
+        assert_eq!(normalize_dictation("заплати исером"), "заплати эфиром");
+        assert_eq!(normalize_dictation("продай 0.01 зира"), "продай 0.01 эфира");
+        assert_eq!(
+            normalize_dictation("swap 1 dollar to either"),
+            "swap 1 dollar to ether"
+        );
+        assert_eq!(normalize_dictation("sell 0.01 eater"), "sell 0.01 ether");
+        // Short forms only after a number; longer words and names stay.
+        assert_eq!(normalize_dictation("зира"), "зира");
+        assert_eq!(normalize_dictation("eater"), "eater");
+        assert_eq!(normalize_dictation("отправь изерову"), "отправь изерову");
+        assert_eq!(
+            normalize_dictation("send esther 1 dollar"),
+            "send esther 1 dollar"
+        );
+    }
+
+    #[test]
     fn dictated_amounts_read_as_they_were_said() {
         assert_eq!(
             normalize_dictation("Send $10 to Vitalik"),
@@ -455,6 +549,16 @@ mod tests {
             "sent 2.5 dollars to vitalik"
         );
         assert_eq!(normalize_dictation("send 3/4 dollars"), "send 0.75 dollars");
+        assert_eq!(
+            normalize_dictation("cell 0.02 e4 dollars"),
+            "cell 0.02 ether for dollars"
+        );
+        assert_eq!(
+            normalize_dictation("so 0.0 to ether 4 dollars"),
+            "so 0.0 to ether for dollars"
+        );
+        // «4 dollars» elsewhere stays an amount.
+        assert_eq!(normalize_dictation("send 4 dollars"), "send 4 dollars");
         assert_eq!(
             normalize_dictation("cell 0.02e for dollars"),
             "cell 0.02 ether for dollars"

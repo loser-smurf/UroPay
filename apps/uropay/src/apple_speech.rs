@@ -24,8 +24,17 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(75);
 const MAX_ANSWER_BYTES: u64 = 16 * 1024;
 
 /// Words the recognizer is nudged towards, besides the contact names.
-const RU_HINTS: &[&str] = &["свапни", "эфир", "эфира", "USDC", "баланс", "Уро"];
-const EN_HINTS: &[&str] = &["swap", "ether", "ETH", "USDC", "balance"];
+const RU_HINTS: &[&str] = &[
+    "свапни",
+    "эфир",
+    "эфира",
+    "изер",
+    "исер",
+    "USDC",
+    "баланс",
+    "Уро",
+];
+const EN_HINTS: &[&str] = &["swap", "ether", "ETH", "Ethereum", "USDC", "balance"];
 
 fn helper() -> Option<Command> {
     let current = std::env::current_exe().ok()?;

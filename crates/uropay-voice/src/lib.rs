@@ -3,7 +3,7 @@
 //! The engine is pure logic around integer samples, so everything except the microphone
 //! itself is testable without hardware:
 //!
-//! - [`Recorder`] is a state machine: wait for speech (`3 s`), record until `1.2 s` of
+//! - [`Recorder`] is a state machine: wait for speech (`3 s`), record until `2 s` of
 //!   silence, and stop at the duration limit regardless of what is said;
 //! - [`frame`] writes a plain 16-bit mono WAV from integer samples and defines the stdout
 //!   framing for the listener (`URP1` magic, typed frames, explicit length);

@@ -91,6 +91,20 @@ pub fn run() -> Result<(), String> {
     .map_err(|error| format!("window: {error}"))
 }
 
+/// The tabs of the settings window, in their order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    /// Status, interface language, network.
+    General,
+    /// Wallet key and Gemini key.
+    Keys,
+    /// Command language, Gemini model, microphone, sound.
+    Voice,
+    Contacts,
+    /// Transfer and swap limits, slippage.
+    Limits,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WalletInput {
     PrivateKey,
@@ -210,7 +224,11 @@ struct SettingsWindow {
 
     wallet_notice: Option<Notice>,
     gemini_notice: Option<Notice>,
-    settings_notice: Option<Notice>,
+    limits_notice: Option<Notice>,
+    network_notice: Option<Notice>,
+    model_notice: Option<Notice>,
+    tab: Tab,
+    interface_notice: Option<Notice>,
     voice_notice: Option<Notice>,
 
     contacts: Vec<Contact>,
@@ -248,11 +266,15 @@ impl SettingsWindow {
         let labels = labels(ru);
         Self {
             labels,
-            settings_notice: if config.is_none() {
+            interface_notice: if config.is_none() {
                 Notice::error(labels.settings_unreadable)
             } else {
                 None
             },
+            limits_notice: None,
+            network_notice: None,
+            model_notice: None,
+            tab: Tab::General,
             path,
             config,
             status: Status::read(),
@@ -644,7 +666,7 @@ impl SettingsWindow {
     fn save_model(&mut self, model: &str) {
         let labels = self.labels;
         let Some(current) = &self.config else {
-            self.gemini_notice = Notice::error(labels.settings_unreadable);
+            self.model_notice = Notice::error(labels.settings_unreadable);
             return;
         };
         let mut next = current.clone();
@@ -653,10 +675,9 @@ impl SettingsWindow {
         match next.save(&self.path) {
             Ok(()) => {
                 self.config = Some(next);
-                self.gemini_notice =
-                    Notice::ok(format!("{}: {}", labels.model_saved, model.trim()));
+                self.model_notice = Notice::ok(format!("{}: {}", labels.model_saved, model.trim()));
             }
-            Err(error) => self.gemini_notice = Notice::error(error.localized(locale)),
+            Err(error) => self.model_notice = Notice::error(error.localized(locale)),
         }
     }
 
@@ -728,15 +749,27 @@ impl SettingsWindow {
         ui.small(l.model_note);
     }
 
-    /// Builds the next configuration from the fields; `clear_rpc` removes the endpoint.
-    fn save_settings(&mut self, ctx: &egui::Context, clear_rpc: bool) {
-        let labels = self.labels;
+    /// Saves one change to the configuration right away. `Config::save` validates first
+    /// (slippage range, limits order, HTTPS-only RPC) and writes atomically with mode 0600; its
+    /// error messages never echo a URL. A `config.json` that cannot be read is not overwritten.
+    fn save_now(&mut self, edit: impl FnOnce(&mut Config)) -> Result<(), String> {
         let Some(current) = &self.config else {
-            self.settings_notice = Notice::error(labels.settings_unreadable);
-            return;
+            return Err(self.labels.settings_unreadable.to_owned());
         };
+        let mut next = current.clone();
+        edit(&mut next);
+        let locale = self.locale();
+        next.save(&self.path)
+            .map_err(|error| error.localized(locale))?;
+        self.config = Some(next);
+        Ok(())
+    }
+
+    /// Spending limits and slippage, from their fields.
+    fn save_limits(&mut self) {
+        let labels = self.labels;
         let Ok(slippage) = self.slippage.trim().parse::<u16>() else {
-            self.settings_notice = Notice::error(labels.bad_slippage);
+            self.limits_notice = Notice::error(labels.bad_slippage);
             return;
         };
         let (Some(per_payment), Some(daily), Some(swap_per), Some(swap_daily)) = (
@@ -745,49 +778,63 @@ impl SettingsWindow {
             usd::parse_cents(&self.swap_per),
             usd::parse_cents(&self.swap_daily),
         ) else {
-            self.settings_notice = Notice::error(labels.bad_amount);
+            self.limits_notice = Notice::error(labels.bad_amount);
             return;
         };
+        self.limits_notice = match self.save_now(|next| {
+            next.slippage_bps = slippage;
+            next.limits.per_payment = UsdCents::from_cents(per_payment);
+            next.limits.daily = UsdCents::from_cents(daily);
+            next.swap_limits.per_payment = UsdCents::from_cents(swap_per);
+            next.swap_limits.daily = UsdCents::from_cents(swap_daily);
+        }) {
+            Ok(()) => Notice::ok(labels.limits_saved),
+            Err(error) => Notice::error(error),
+        };
+    }
 
-        if let Some(device) = &self.voice_device {
-            if !device_name_is_acceptable(device) {
-                self.settings_notice = Notice::error(labels.bad_device);
-                return;
-            }
+    /// The RPC endpoint from its field, or none (`clear`): the public default is used.
+    fn save_rpc(&mut self, ctx: &egui::Context, clear: bool) {
+        let labels = self.labels;
+        let url = self.rpc_input.trim().to_owned();
+        if !clear && url.is_empty() {
+            return;
         }
-
-        let mut next = current.clone();
-        next.slippage_bps = slippage;
-        next.limits.per_payment = UsdCents::from_cents(per_payment);
-        next.limits.daily = UsdCents::from_cents(daily);
-        next.swap_limits.per_payment = UsdCents::from_cents(swap_per);
-        next.swap_limits.daily = UsdCents::from_cents(swap_daily);
-        next.locale = self.locale;
-        next.voice_responses = self.voice_responses;
-        next.sound_ducking = self.sound_ducking;
-        next.voice_device = self.voice_device.clone();
-        if clear_rpc {
-            next.rpc_url = None;
-        } else if !self.rpc_input.trim().is_empty() {
-            next.rpc_url = Some(self.rpc_input.trim().to_owned());
-        }
-
-        // `save` validates first (slippage range, limits order, HTTPS-only RPC) and writes
-        // atomically with mode 0600. Its error messages never echo the URL.
-        let locale = self.locale();
-        match next.save(&self.path) {
+        let saved = self.save_now(|next| {
+            next.rpc_url = (!clear).then_some(url);
+        });
+        self.network_notice = match saved {
             Ok(()) => {
                 self.rpc_input.zeroize();
                 forget_field(ctx, rpc_field());
-                self.labels = labels_for(next.locale);
+                Notice::ok(labels.rpc_saved)
+            }
+            Err(error) => Notice::error(error),
+        };
+    }
+
+    /// The interface language, right away: the window switches to it.
+    fn save_locale(&mut self, ctx: &egui::Context, locale: Locale) {
+        match self.save_now(|next| next.locale = locale) {
+            Ok(()) => {
+                self.locale = locale;
+                self.labels = labels_for(locale);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                     self.labels.window_title.to_owned(),
                 ));
-                self.config = Some(next);
-                self.settings_notice = Notice::ok(self.labels.settings_saved);
+                self.interface_notice = Notice::ok(self.labels.saved);
             }
-            Err(error) => self.settings_notice = Notice::error(error.localized(locale)),
+            Err(error) => self.interface_notice = Notice::error(error),
         }
+    }
+
+    /// One voice setting (microphone, spoken statuses, ducking), right away.
+    fn save_voice(&mut self, edit: impl FnOnce(&mut Config)) {
+        let labels = self.labels;
+        self.voice_notice = match self.save_now(edit) {
+            Ok(()) => Notice::ok(labels.saved),
+            Err(error) => Notice::error(error),
+        };
     }
 
     fn status_ui(&self, ui: &mut egui::Ui) {
@@ -971,20 +1018,87 @@ impl SettingsWindow {
                 }
             }
         });
-        ui.add_space(4.0);
-        self.model_ui(ui);
         notice_ui(ui, self.gemini_notice.as_ref());
     }
 
-    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+    /// The Gemini model that understands commands, saved at once.
+    fn model_section_ui(&mut self, ui: &mut egui::Ui) {
+        self.model_ui(ui);
+        notice_ui(ui, self.model_notice.as_ref());
+    }
+
+    /// The tab bar: one button per tab, the open one highlighted.
+    fn tabs_ui(&mut self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (tab, title) in [
+                (Tab::General, l.tab_general),
+                (Tab::Keys, l.tab_keys),
+                (Tab::Voice, l.tab_voice),
+                (Tab::Contacts, l.contacts_section),
+                (Tab::Limits, l.limits_section),
+            ] {
+                let text = egui::RichText::new(title).font(theme::semibold(13.0));
+                if ui.selectable_label(self.tab == tab, text).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+        ui.add_space(2.0);
+        ui.separator();
+    }
+
+    /// Limits for transfers and swaps, and the swap slippage.
+    fn limits_ui(&mut self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        let field = |ui: &mut egui::Ui, label: &str, value: &mut String| {
+            ui.weak(label);
+            ui.add(egui::TextEdit::singleline(value).desired_width(90.0));
+            ui.end_row();
+        };
+        group(ui, l.transfers_group);
+        egui::Grid::new("uropay.limits.transfers")
+            .num_columns(2)
+            .spacing([18.0, 8.0])
+            .min_col_width(150.0)
+            .show(ui, |ui| {
+                field(ui, l.per_payment, &mut self.per_payment);
+                field(ui, l.daily, &mut self.daily);
+            });
+        group(ui, l.swaps_group);
+        egui::Grid::new("uropay.limits.swaps")
+            .num_columns(2)
+            .spacing([18.0, 8.0])
+            .min_col_width(150.0)
+            .show(ui, |ui| {
+                field(ui, l.swap_per, &mut self.swap_per);
+                field(ui, l.swap_daily, &mut self.swap_daily);
+                field(ui, l.slippage, &mut self.slippage);
+            });
+        ui.add_space(6.0);
+        if ui
+            .add_enabled(
+                self.config.is_some(),
+                theme::primary(&pal(ui), l.save_limits),
+            )
+            .clicked()
+        {
+            self.save_limits();
+        }
+        ui.small(l.limits_note);
+        notice_ui(ui, self.limits_notice.as_ref());
+    }
+
+    /// The Sepolia RPC endpoint: masked while typed, never shown back.
+    fn network_ui(&mut self, ui: &mut egui::Ui) {
         let l = self.labels;
         let rpc_configured = self
             .config
             .as_ref()
             .is_some_and(|config| config.rpc_url.is_some());
-
         ui.weak(l.rpc_url);
-        // A keyed endpoint is a secret: masked while typed, never shown back.
         ui.add(
             egui::TextEdit::singleline(&mut *self.rpc_input)
                 .id(rpc_field())
@@ -996,56 +1110,35 @@ impl SettingsWindow {
                 })
                 .desired_width(f32::INFINITY),
         );
-        ui.add_space(6.0);
-
-        egui::Grid::new("settings")
-            .num_columns(2)
-            .spacing([18.0, 8.0])
-            .show(ui, |ui| {
-                ui.weak(l.slippage);
-                ui.add(egui::TextEdit::singleline(&mut self.slippage).desired_width(90.0));
-                ui.end_row();
-
-                ui.weak(l.per_payment);
-                ui.add(egui::TextEdit::singleline(&mut self.per_payment).desired_width(90.0));
-                ui.end_row();
-
-                ui.weak(l.daily);
-                ui.add(egui::TextEdit::singleline(&mut self.daily).desired_width(90.0));
-                ui.end_row();
-
-                ui.weak(l.swap_per);
-                ui.add(egui::TextEdit::singleline(&mut self.swap_per).desired_width(90.0));
-                ui.end_row();
-
-                ui.weak(l.swap_daily);
-                ui.add(egui::TextEdit::singleline(&mut self.swap_daily).desired_width(90.0));
-                ui.end_row();
-
-                ui.weak(l.language);
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.locale, Locale::En, "English");
-                    ui.selectable_value(&mut self.locale, Locale::Ru, "Русский");
-                });
-                ui.end_row();
-            });
-        ui.checkbox(&mut self.voice_responses, l.voice_responses);
-        ui.checkbox(&mut self.sound_ducking, l.sound_ducking);
-        ui.add_space(6.0);
-
         ui.horizontal(|ui| {
-            let writable = self.config.is_some();
+            let ready = self.config.is_some() && !self.rpc_input.trim().is_empty();
             if ui
-                .add_enabled(writable, theme::primary(&pal(ui), l.save_settings))
+                .add_enabled(ready, theme::primary(&pal(ui), l.save_rpc))
                 .clicked()
             {
-                self.save_settings(ui.ctx(), false);
+                self.save_rpc(ui.ctx(), false);
             }
             if rpc_configured && ui.button(l.clear_rpc).clicked() {
-                self.save_settings(ui.ctx(), true);
+                self.save_rpc(ui.ctx(), true);
             }
         });
-        notice_ui(ui, self.settings_notice.as_ref());
+        ui.small(l.rpc_note);
+        notice_ui(ui, self.network_notice.as_ref());
+    }
+
+    /// The interface language, saved at once.
+    fn interface_ui(&mut self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        let mut chosen = self.locale;
+        ui.horizontal(|ui| {
+            ui.weak(l.language);
+            ui.selectable_value(&mut chosen, Locale::En, "English");
+            ui.selectable_value(&mut chosen, Locale::Ru, "Русский");
+        });
+        if chosen != self.locale {
+            self.save_locale(ui.ctx(), chosen);
+        }
+        notice_ui(ui, self.interface_notice.as_ref());
     }
 
     fn contacts_ui(&mut self, ui: &mut egui::Ui) {
@@ -1182,12 +1275,13 @@ impl SettingsWindow {
         let busy = self.busy();
         let running = self.running();
 
+        group(ui, l.recognition_group);
         ui.add_enabled_ui(!busy, |ui| self.speech_language_ui(ui));
-        ui.add_space(4.0);
 
+        group(ui, l.microphone);
         ui.add_enabled_ui(!busy, |ui| {
+            let before = self.voice_device.clone();
             ui.horizontal(|ui| {
-                ui.label(l.microphone);
                 let selected = self
                     .voice_device
                     .clone()
@@ -1207,6 +1301,18 @@ impl SettingsWindow {
                     self.load_devices(ui.ctx());
                 }
             });
+            if self.voice_device != before {
+                let device = self.voice_device.clone();
+                if device
+                    .as_deref()
+                    .is_some_and(|name| !device_name_is_acceptable(name))
+                {
+                    self.voice_notice = Notice::error(l.bad_device);
+                    self.voice_device = before;
+                } else {
+                    self.save_voice(|next| next.voice_device = device);
+                }
+            }
             ui.small(l.mic_save_hint);
             ui.add_space(4.0);
 
@@ -1226,6 +1332,24 @@ impl SettingsWindow {
             }
         });
 
+        group(ui, l.sound_group);
+        ui.add_enabled_ui(!busy, |ui| {
+            if ui
+                .checkbox(&mut self.voice_responses, l.voice_responses)
+                .changed()
+            {
+                let on = self.voice_responses;
+                self.save_voice(|next| next.voice_responses = on);
+            }
+            if ui
+                .checkbox(&mut self.sound_ducking, l.sound_ducking)
+                .changed()
+            {
+                let on = self.sound_ducking;
+                self.save_voice(|next| next.sound_ducking = on);
+            }
+        });
+
         if let Some(job) = running.filter(|job| job.uses_microphone()) {
             let understanding = self.voice_progress.as_deref() == Some(voice::UNDERSTANDING);
             ui.horizontal(|ui| {
@@ -1237,7 +1361,7 @@ impl SettingsWindow {
                 }
             });
             if job == Job::Recognize && understanding {
-                ui.small(l.audio_not_kept);
+                ui.small(l.audio_sent);
             }
         }
         notice_ui(ui, self.voice_notice.as_ref());
@@ -1266,18 +1390,40 @@ impl eframe::App for SettingsWindow {
                     .inner_margin(egui::Margin::symmetric(16, 6)),
             )
             .show(ctx, |ui| {
+                self.tabs_ui(ui);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let l = self.labels;
-                    section(ui, l.status, |ui| self.status_ui(ui));
-                    ui.add_enabled_ui(!busy, |ui| {
-                        section(ui, l.wallet_section, |ui| self.wallet_ui(ui));
-                        section(ui, l.gemini_section, |ui| self.gemini_ui(ui));
-                    });
-                    section(ui, l.voice_section, |ui| self.voice_ui(ui));
-                    ui.add_enabled_ui(!busy, |ui| {
-                        section(ui, l.contacts_section, |ui| self.contacts_ui(ui));
-                        section(ui, l.settings_section, |ui| self.settings_ui(ui));
-                    });
+                    match self.tab {
+                        Tab::General => {
+                            section(ui, l.status, |ui| self.status_ui(ui));
+                            ui.add_enabled_ui(!busy, |ui| {
+                                section(ui, l.interface_section, |ui| self.interface_ui(ui));
+                                section(ui, l.network, |ui| self.network_ui(ui));
+                            });
+                        }
+                        Tab::Keys => {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                section(ui, l.wallet_section, |ui| self.wallet_ui(ui));
+                                section(ui, l.gemini_section, |ui| self.gemini_ui(ui));
+                            });
+                        }
+                        Tab::Voice => {
+                            section(ui, l.voice_section, |ui| self.voice_ui(ui));
+                            ui.add_enabled_ui(!busy, |ui| {
+                                section(ui, l.model_section, |ui| self.model_section_ui(ui));
+                            });
+                        }
+                        Tab::Contacts => {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                section(ui, l.contacts_section, |ui| self.contacts_ui(ui));
+                            });
+                        }
+                        Tab::Limits => {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                section(ui, l.limits_section, |ui| self.limits_ui(ui));
+                            });
+                        }
+                    }
                     let shown_elsewhere = matches!(
                         running,
                         Some(Job::ImportWallet | Job::MicTest | Job::Recognize)
@@ -1337,6 +1483,17 @@ fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// A drawn dot and a word: green when present, orange when missing.
+/// A small group heading inside a section card («Переводы», «Микрофон»).
+fn group(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new(title)
+            .font(theme::semibold(12.0))
+            .color(pal(ui).secondary),
+    );
+    ui.add_space(2.0);
+}
+
 fn presence(ui: &mut egui::Ui, present: bool, yes: &str, no: &str) {
     let p = pal(ui);
     if present {
@@ -1368,7 +1525,7 @@ fn progress_label(l: &Labels, event: Option<&str>) -> &'static str {
     match event {
         Some("recording") => l.say_command,
         Some("speech") => l.hearing,
-        Some("silence" | "truncated" | "done") => l.recorded,
+        Some("silence" | "truncated" | "recorded" | "done") => l.recorded,
         Some("timeout") => l.no_speech_yet,
         Some(name) if name == voice::UNDERSTANDING => l.understanding,
         _ => l.starting_mic,
@@ -1399,12 +1556,12 @@ fn describe_recording(l: &Labels, recording: &voice::Recording) -> String {
     text
 }
 
-/// «You said: …», «Understood as: …» (or why not), and the reminder that nothing ran.
+/// «Understood as: …» (or why not) and the reminder that nothing ran. The words heard are
+/// not shown (ADR 0036); only a failed recognition is.
 fn describe_recognition(l: &Labels, locale: Locale, recognition: &voice::Recognition) -> String {
     let said = match &recognition.transcript {
-        Ok(transcript) if transcript.is_empty() => format!("{}: —", l.you_said),
-        Ok(transcript) => format!("{} ({}): «{transcript}»", l.you_said, recognition.heard_by),
-        Err(error) => format!("{}: {}", l.transcript_failed, error.localized(locale)),
+        Ok(_) => String::new(),
+        Err(error) => format!("{}: {}\n", l.transcript_failed, error.localized(locale)),
     };
     let meant = match &recognition.intent {
         Ok(intent) => format!("{}: {}", l.understood_as, describe_intent(l, intent)),
@@ -1415,7 +1572,7 @@ fn describe_recognition(l: &Labels, locale: Locale, recognition: &voice::Recogni
         .as_deref()
         .map(|json| format!("\n{}:\n{json}", l.gemini_json))
         .unwrap_or_default();
-    format!("{said}\n{meant}{json}\n{}", l.intent_note)
+    format!("{said}{meant}{json}\n{}", l.intent_note)
 }
 
 /// The validated intent as one line.
@@ -1530,7 +1687,7 @@ mod tests {
     use crate::voice::UNDERSTANDING;
 
     #[test]
-    fn recognition_shows_what_was_said_and_what_it_means() {
+    fn recognition_shows_what_it_means_not_what_was_said() {
         use super::describe_recognition;
         use crate::voice::Recognition;
         use uropay_core::{Error, Locale};
@@ -1543,13 +1700,10 @@ mod tests {
                 r#"{"action":"transfer","recipient":"Виталик","token":"USDC","amount":"10"}"#,
             ),
             json: Some("{\"action\": \"transfer\"}".to_owned()),
-            heard_by: "Apple",
         };
         let text = describe_recognition(l, Locale::Ru, &said);
-        assert!(
-            text.contains("Вы сказали (Apple): «переведи виталику 10 долларов»"),
-            "{text}"
-        );
+        assert!(!text.contains("переведи виталику"), "{text}");
+        assert!(!text.contains("Вы сказали"), "{text}");
         assert!(
             text.contains("Понято как: Перевод: 10 USDC → contact Виталик"),
             "{text}"
@@ -1564,7 +1718,6 @@ mod tests {
                 reason: "unsupported action",
             }),
             json: None,
-            heard_by: "Vosk",
         };
         let text = describe_recognition(l, Locale::Ru, &half);
         assert!(text.contains(l.transcript_failed), "{text}");

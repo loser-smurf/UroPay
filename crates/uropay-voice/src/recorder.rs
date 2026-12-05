@@ -5,7 +5,7 @@
 //! | Limit | Value | What happens |
 //! |---|---|---|
 //! | start timeout | [`START_TIMEOUT_MS`] (3 s) | no speech → [`Step::NoSpeech`], no audio |
-//! | trailing silence | [`SILENCE_AFTER_SPEECH_MS`] (1.2 s) | [`Step::Silence`], audio kept |
+//! | trailing silence | [`SILENCE_AFTER_SPEECH_MS`] (2 s) | [`Step::Silence`], audio kept |
 //! | total duration | [`MAX_DURATION_MS`] (15 s) | [`Step::MaxDuration`], audio truncated |
 //!
 //! Speech versus silence is an integer threshold on the RMS of each frame: no float in the
@@ -15,22 +15,27 @@
 /// Wait for the first speech frame, in milliseconds.
 pub const START_TIMEOUT_MS: u64 = 3_000;
 /// Silence after speech that ends the command, in milliseconds.
-/// 1.2 s: a short pause between words ("переведи… Виталику") does not end the command, and
-/// the last word is not clipped.
-pub const SILENCE_AFTER_SPEECH_MS: u64 = 1_200;
+/// 2 s (ADR 0036): a pause to recall a name or an amount ("переведи… Виталику… пять
+/// долларов") does not end the command, and the last, quieter word is not clipped. 1.2 s cut
+/// commands off in the middle.
+pub const SILENCE_AFTER_SPEECH_MS: u64 = 2_000;
 /// Hard cap on one command, in milliseconds.
 pub const MAX_DURATION_MS: u64 = 15_000;
 /// Analysis frame, in milliseconds.
 pub const FRAME_MS: u64 = 30;
 /// RMS above which a frame counts as speech (16-bit samples).
 pub const SPEECH_RMS: u64 = 500;
+/// Once speech has started, a frame at least this share of [`SPEECH_RMS`] (in percent) still
+/// counts as speech: the end of a phrase is said more quietly than its start, and it must not
+/// start the silence that ends the command (ADR 0036).
+pub const KEEP_SPEAKING_PERCENT: u64 = 60;
 /// Hard cap on recorded PCM, in bytes (15 s at 16 kHz mono is 480 000 bytes).
 pub const MAX_RECORDING_BYTES: usize = 4 * 1024 * 1024;
 
 /// Why the command ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoneReason {
-    /// `1.2 s` of silence after speech.
+    /// `2 s` of silence after speech.
     Silence,
     /// The duration limit was reached; the audio is truncated, not discarded.
     MaxDuration,
@@ -143,7 +148,12 @@ impl Recorder {
         }
 
         let rms = rms(frame);
-        let speech = rms >= self.config.speech_rms;
+        let threshold = if self.speech_started {
+            self.config.speech_rms * KEEP_SPEAKING_PERCENT / 100
+        } else {
+            self.config.speech_rms
+        };
+        let speech = rms >= threshold;
 
         // The frame that starts speech is kept whole: cutting it loses the first syllable.
         self.samples.extend_from_slice(frame);
@@ -303,6 +313,19 @@ mod tests {
         assert_eq!(recorder.push(&LOUD), Step::Speaking);
         assert_eq!(recorder.push(&QUIET), Step::Speaking);
         assert_eq!(recorder.push(&QUIET), Step::Speaking);
+    }
+
+    #[test]
+    fn a_quieter_end_of_the_phrase_is_still_speech() {
+        // Below the start threshold, above its share kept once speech is going.
+        const SOFT: [i16; 480] = [400; 480];
+        let mut recorder = recorder();
+        assert_eq!(recorder.push(&SOFT), Step::Listening);
+        assert_eq!(recorder.push(&LOUD), Step::SpeechStarted);
+        let quiet_frames = SILENCE_AFTER_SPEECH_MS.div_ceil(super::FRAME_MS);
+        for _ in 0..quiet_frames * 2 {
+            assert_eq!(recorder.push(&SOFT), Step::Speaking);
+        }
     }
 
     #[test]

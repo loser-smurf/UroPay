@@ -387,6 +387,185 @@ pub fn amount_agrees_with_transcript(intent: &Intent, transcript: &str) -> bool 
         .any(|heard| heard == amount.base_units())
 }
 
+/// Whether `transcript` ties the intent's amount to the other token: the number is heard
+/// right before a unit of the other token («свапни эфир на 1 доллар» understood as 1 ETH,
+/// «0.01 ether» understood as 0.01 USDC) and never before a unit of its own. Such an answer
+/// moves the wrong token — a dollar number as ether is thousands of times more — and is
+/// refused (ADR 0034).
+#[must_use]
+pub fn amount_unit_contradicts(intent: &Intent, transcript: &str) -> bool {
+    let Some(amount) = intent.amount() else {
+        return false;
+    };
+    let words: Vec<String> = transcript
+        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
+        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut own = false;
+    let mut other = false;
+    for (index, word) in words.iter().enumerate() {
+        let same = is_number(word)
+            && TokenAmount::parse(amount.token(), &word.replace(',', "."))
+                .is_ok_and(|heard| heard.base_units() == amount.base_units());
+        if !same {
+            continue;
+        }
+        match words.get(index + 1).and_then(|unit| unit_token(unit)) {
+            Some(token) if token == amount.token() => own = true,
+            Some(_) => other = true,
+            None => {}
+        }
+    }
+    other && !own
+}
+
+/// The swap the speaker meant when the number was said in dollars but the model sold ether:
+/// «свапни эфир на 5 долларов» answered as «sell 5 ETH» becomes «5 USDC → ETH» (ADR 0034).
+///
+/// Only that direction, and only without «купи» / «продай» / «buy» / «sell», which name the
+/// direction themselves: a dollar amount is the one the speaker said, and selling it is never
+/// more than was said. An ether amount is never turned around. `None`: leave the answer as
+/// it is (the unit check still refuses a contradiction).
+#[must_use]
+pub fn swap_paid_in_dollars(intent: &Intent, transcript: &str) -> Option<Intent> {
+    let Intent::Swap(swap) = intent else {
+        return None;
+    };
+    if swap.token_in != Token::Eth {
+        return None;
+    }
+    let words: Vec<String> = transcript
+        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
+        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect();
+    const DIRECTION_VERBS: [&str; 10] = [
+        "купи",
+        "купить",
+        "покупай",
+        "прикупи",
+        "buy",
+        "purchase",
+        "продай",
+        "продать",
+        "sell",
+        "cell",
+    ];
+    if words
+        .iter()
+        .any(|word| DIRECTION_VERBS.contains(&word.as_str()))
+    {
+        return None;
+    }
+    let number = swap.amount_in.to_decimal_string();
+    let said_in_dollars = words.windows(2).any(|pair| {
+        is_number(&pair[0])
+            && TokenAmount::parse(Token::Eth, &pair[0].replace(',', "."))
+                .is_ok_and(|heard| heard == swap.amount_in)
+            && unit_token(&pair[1]) == Some(Token::Usdc)
+    });
+    if !said_in_dollars {
+        return None;
+    }
+    let amount_in = TokenAmount::parse(Token::Usdc, &number).ok()?;
+    Some(Intent::Swap(SwapIntent {
+        token_in: Token::Usdc,
+        token_out: Token::Eth,
+        amount_in,
+        slippage_bps: swap.slippage_bps,
+    }))
+}
+
+/// The swap a short command names by itself: «swap 1 dollar», «поменяй 0.01 эфира».
+///
+/// Only two tokens exist, so a swap verb, exactly one number and the unit right after it
+/// say everything: the unit's token is given away, the other one is received. Used only when
+/// the model calls such a command incomplete (ADR 0035). `None` whenever anything else could
+/// matter: a second number, the other token named, «купи» / «продай» / «buy» / «sell»
+/// (they set the direction themselves), cents, a zero amount.
+#[must_use]
+pub fn plain_swap(transcript: &str) -> Option<Intent> {
+    const SWAP_VERBS: [&str; 14] = [
+        "swap",
+        "convert",
+        "exchange",
+        "trade",
+        "свапни",
+        "свапнуть",
+        "свап",
+        "обменяй",
+        "обменять",
+        "поменяй",
+        "поменять",
+        "конвертируй",
+        "смени",
+        "сменить",
+    ];
+    const DIRECTION_VERBS: [&str; 6] = ["продай", "продать", "sell", "cell", "buy", "purchase"];
+    let words: Vec<String> = transcript
+        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
+        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if !words.iter().any(|word| SWAP_VERBS.contains(&word.as_str()))
+        || words.iter().any(|word| {
+            DIRECTION_VERBS.contains(&word.as_str()) || BUY_VERBS.contains(&word.as_str())
+        })
+    {
+        return None;
+    }
+    let mut numbers = words.iter().enumerate().filter(|(_, word)| is_number(word));
+    let (index, number) = numbers.next()?;
+    if numbers.next().is_some() {
+        return None;
+    }
+    let unit = words.get(index + 1)?;
+    if unit.starts_with("cent") || unit.starts_with("цент") {
+        return None;
+    }
+    let token_in = unit_token(unit)?;
+    let token_out = match token_in {
+        Token::Usdc => Token::Eth,
+        Token::Eth => Token::Usdc,
+    };
+    if words.iter().any(|word| unit_token(word) == Some(token_out)) {
+        return None;
+    }
+    let amount_in = TokenAmount::parse(token_in, &number.replace(',', ".")).ok()?;
+    if amount_in.base_units().is_zero() {
+        return None;
+    }
+    Some(Intent::Swap(SwapIntent {
+        token_in,
+        token_out,
+        amount_in,
+        slippage_bps: DEFAULT_SLIPPAGE_BPS,
+    }))
+}
+
+/// The token a unit word names, as heard by either recognizer.
+fn unit_token(word: &str) -> Option<Token> {
+    const USDC: &[&str] = &[
+        "dollar",
+        "доллар",
+        "бакс",
+        "buck",
+        "cent",
+        "цент",
+        "usdc",
+        "юсдс",
+    ];
+    const ETH: &[&str] = &["ether", "either", "eth", "эфир", "ethereum"];
+    if USDC.iter().any(|unit| word.starts_with(unit)) {
+        Some(Token::Usdc)
+    } else if ETH.iter().any(|unit| word.starts_with(unit)) {
+        Some(Token::Eth)
+    } else {
+        None
+    }
+}
+
 fn is_number(word: &str) -> bool {
     word.bytes().any(|b| b.is_ascii_digit())
         && word
@@ -465,14 +644,21 @@ pub fn buy_without_payment(transcript: &str) -> bool {
     else {
         return false;
     };
-    // "buy 10 dollars of ether": the amount paid comes first.
-    let paid_first = words[verb..].windows(3).any(|w| {
-        (w[0].bytes().any(|b| b.is_ascii_digit()) || says_a_number(&w[0]))
-            && ["dollar", "buck", "usdc"]
-                .iter()
-                .any(|unit| w[1].starts_with(unit))
-            && w[2] == "of"
-    });
+    // "buy 10 dollars of ether": the amount paid comes first. Also right after the verb
+    // when the rest is misheard ("buy 10 dollars aviva"): dollars said with a number right
+    // after "buy" are what is paid; an answer tying them to ether is refused by the unit
+    // check ([`amount_unit_contradicts`]).
+    let is_amount = |word: &String| word.bytes().any(|b| b.is_ascii_digit()) || says_a_number(word);
+    let is_dollars = |word: &String| {
+        ["dollar", "buck", "usdc"]
+            .iter()
+            .any(|unit| word.starts_with(unit))
+    };
+    let paid_first = words[verb..]
+        .windows(3)
+        .any(|w| is_amount(&w[0]) && is_dollars(&w[1]) && w[2] == "of")
+        || (words.get(verb + 1).is_some_and(is_amount)
+            && words.get(verb + 2).is_some_and(is_dollars));
     if paid_first {
         return false;
     }
@@ -665,6 +851,8 @@ mod amount_check_tests {
         assert!(!buy_without_payment("Свапни 1 доллар на эфир"));
         assert!(!buy_without_payment("Продай 0.01 эфира"));
         assert!(!buy_without_payment("buy 10 dollars of ether"));
+        // «of ether» misheard: dollars right after «buy» are still what is paid.
+        assert!(!buy_without_payment("buy 10 dollars aviva"));
         assert!(!buy_without_payment("buy ether with 5 dollars"));
         assert!(buy_without_payment("buy some ether"));
     }
@@ -683,6 +871,127 @@ mod amount_check_tests {
             &transfer_eth("1"),
             "Переведи Виталику эфир"
         ));
+    }
+
+    #[test]
+    fn an_amount_tied_to_the_other_token_is_refused() {
+        use super::amount_unit_contradicts;
+        let swap = |token_in: &str, token_out: &str, amount: &str| {
+            Intent::from_model_json(&format!(
+                r#"{{"action":"swap","token_in":"{token_in}","token_out":"{token_out}","amount_in":"{amount}"}}"#
+            ))
+            .expect("valid")
+        };
+        // «Свапни эфир на 1 доллар» understood as selling 1 ETH.
+        assert!(amount_unit_contradicts(
+            &swap("ETH", "USDC", "1"),
+            "свапни эфир на 1 доллар"
+        ));
+        assert!(!amount_unit_contradicts(
+            &swap("USDC", "ETH", "1"),
+            "свапни эфир на 1 доллар"
+        ));
+        // «convert 0.01 ether» understood as 0.01 USDC; Vosk's «either» is ether too.
+        assert!(amount_unit_contradicts(
+            &swap("USDC", "ETH", "0.01"),
+            "then verb 0.01 either 30 dollars"
+        ));
+        assert!(!amount_unit_contradicts(
+            &swap("ETH", "USDC", "0.01"),
+            "convert 0.01 ether to dollars"
+        ));
+        // No unit after the number, or the right one somewhere: nothing to contradict.
+        assert!(!amount_unit_contradicts(
+            &swap("USDC", "ETH", "5"),
+            "buy 5 aviva"
+        ));
+        assert!(!amount_unit_contradicts(
+            &swap("USDC", "ETH", "75"),
+            "swap 0.75 dollars"
+        ));
+        assert!(!amount_unit_contradicts(
+            &swap("ETH", "USDC", "0.02"),
+            "продай 0.02 эфира за доллары"
+        ));
+        assert!(amount_unit_contradicts(
+            &transfer_eth("10"),
+            "send 10 dollars to vitalik"
+        ));
+    }
+
+    #[test]
+    fn a_dollar_amount_sold_as_ether_is_turned_back() {
+        use super::swap_paid_in_dollars;
+        let swap = |token_in: &str, token_out: &str, amount: &str| {
+            Intent::from_model_json(&format!(
+                r#"{{"action":"swap","token_in":"{token_in}","token_out":"{token_out}","amount_in":"{amount}"}}"#
+            ))
+            .expect("valid")
+        };
+        assert_eq!(
+            swap_paid_in_dollars(&swap("ETH", "USDC", "5"), "свапни эфир на 5 долларов"),
+            Some(swap("USDC", "ETH", "5"))
+        );
+        assert_eq!(
+            swap_paid_in_dollars(&swap("ETH", "USDC", "1"), "swap ether for 1 dollar"),
+            Some(swap("USDC", "ETH", "1"))
+        );
+        // The verb names the direction, the number is ether, or it is already dollars.
+        assert_eq!(
+            swap_paid_in_dollars(&swap("ETH", "USDC", "5"), "продай эфир на 5 долларов"),
+            None
+        );
+        assert_eq!(
+            swap_paid_in_dollars(&swap("ETH", "USDC", "0.01"), "свапни 0.01 эфира на доллары"),
+            None
+        );
+        assert_eq!(
+            swap_paid_in_dollars(&swap("USDC", "ETH", "5"), "свапни эфир на 5 долларов"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_short_swap_names_its_direction_by_the_unit() {
+        use super::plain_swap;
+        let swap = |token_in: &str, token_out: &str, amount: &str| {
+            Intent::from_model_json(&format!(
+                r#"{{"action":"swap","token_in":"{token_in}","token_out":"{token_out}","amount_in":"{amount}"}}"#
+            ))
+            .expect("valid")
+        };
+        assert_eq!(plain_swap("swap 1 dollar"), Some(swap("USDC", "ETH", "1")));
+        assert_eq!(
+            plain_swap("Swap 5 dollars."),
+            Some(swap("USDC", "ETH", "5"))
+        );
+        assert_eq!(
+            plain_swap("convert 0.01 ether"),
+            Some(swap("ETH", "USDC", "0.01"))
+        );
+        assert_eq!(
+            plain_swap("поменяй 2 доллара"),
+            Some(swap("USDC", "ETH", "2"))
+        );
+        assert_eq!(
+            plain_swap("свапни 0,05 эфира"),
+            Some(swap("ETH", "USDC", "0.05"))
+        );
+        // Anything that could change the meaning is left to the model and the checks.
+        for refused in [
+            "swap dollars",
+            "swap 1 dollar for 2 ether",
+            "swap ether for 1 dollar",
+            "свапни эфир на 1 доллар",
+            "sell 1 dollar",
+            "buy 1 ether",
+            "swap 50 cents",
+            "swap 0 dollars",
+            "swap 1",
+            "send 1 dollar",
+        ] {
+            assert_eq!(plain_swap(refused), None, "{refused}");
+        }
     }
 }
 

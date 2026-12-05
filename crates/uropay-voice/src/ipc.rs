@@ -50,6 +50,9 @@ pub mod event {
     pub const CANCELLED: &str = "cancelled";
     /// Nothing was said within the start timeout.
     pub const TIMEOUT: &str = "timeout";
+    /// The command's audio has been sent in full; speech to text follows, then `done`. The
+    /// app starts Apple's recognizer on the audio here, in parallel with Vosk (ADR 0033).
+    pub const RECORDED: &str = "recorded";
     /// One command is over; `reason` and `decision` follow.
     pub const DONE: &str = "done";
     /// The listener failed; no audio follows.

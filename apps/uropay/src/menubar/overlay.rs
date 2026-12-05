@@ -3,7 +3,7 @@
 //! One call, one short-lived process:
 //!
 //! 1. record one command through the usual listener path (`voice::recognize`: 3 s to start,
-//!    1.2 s of silence, 15 s cap) — a capsule at the top of the screen;
+//!    2 s of silence, 15 s cap) — a capsule at the top of the screen;
 //! 2. a transfer or a swap goes through the **same** `flow::send_*` door as `uropay app`
 //!    (ADR 0011); only the confirmation differs: the card is shown here and the user clicks
 //!    "Confirm" — there is no default, the 60 s decision timeout answers **no**, and closing
@@ -107,8 +107,8 @@ struct Summary {
 /// What the worker tells the panel.
 enum Msg {
     Progress(String),
+    /// The model's JSON, behind a toggle. What was said is not shown (ADR 0036).
     Heard {
-        said: Option<String>,
         json: Option<String>,
     },
     Summary(Summary),
@@ -193,7 +193,6 @@ struct Overlay {
     since: Instant,
     opened: Instant,
     progress: Option<String>,
-    said: Option<String>,
     json: Option<String>,
     show_json: bool,
     summary: Option<Summary>,
@@ -231,7 +230,6 @@ impl Overlay {
             since: Instant::now(),
             opened: Instant::now(),
             progress: None,
-            said: None,
             json: None,
             show_json: false,
             summary: None,
@@ -251,17 +249,18 @@ impl Overlay {
         while let Ok(message) = self.from_worker.try_recv() {
             match message {
                 Msg::Progress(name) => {
-                    if (name == voice::UNDERSTANDING || name == "checking")
-                        && matches!(self.stage, Stage::Listening)
-                    {
+                    // The command is over as soon as the silence after it is heard: the pill
+                    // says so at once instead of after speech to text.
+                    let over = matches!(
+                        name.as_str(),
+                        "silence" | "truncated" | "recorded" | "checking"
+                    ) || name == voice::UNDERSTANDING;
+                    if over && matches!(self.stage, Stage::Listening) {
                         self.go(Stage::Working);
                     }
                     self.progress = Some(name);
                 }
-                Msg::Heard { said, json } => {
-                    self.said = said;
-                    self.json = json;
-                }
+                Msg::Heard { json } => self.json = json,
                 Msg::Summary(summary) => self.summary = Some(summary),
                 Msg::Card(lines) => {
                     self.card = lines;
@@ -668,19 +667,9 @@ impl Overlay {
             });
     }
 
-    /// «…what was said…» and the Gemini JSON behind a toggle.
+    /// The Gemini JSON behind a toggle. The words heard are not shown (ADR 0036).
     fn heard(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let l = self.labels;
-        if let Some(said) = self.said.as_deref().filter(|s| !s.trim().is_empty()) {
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new(format!("«{said}"))
-                        .font(theme::regular(12.0))
-                        .color(p.tertiary)
-                        .italics(),
-                );
-            });
-        }
         let Some(json) = self.json.clone() else {
             return;
         };
@@ -889,14 +878,7 @@ async fn operate(
     })
     .await?;
 
-    // Who heard it, after the text: tells a live misrecognition by Apple from one by Vosk.
-    let said = recognition
-        .transcript
-        .as_ref()
-        .ok()
-        .map(|said| format!("{said}» · {}", recognition.heard_by));
     let _ = to_panel.send(Msg::Heard {
-        said,
         json: recognition.json.clone(),
     });
     repaint.request_repaint();

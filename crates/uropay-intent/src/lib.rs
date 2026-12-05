@@ -26,8 +26,8 @@ pub use gemini::{
     MAX_PROMPT_CONTACTS, MAX_TRANSCRIPT_CHARS,
 };
 pub use intent::{
-    amount_agrees_with_transcript, buy_without_payment, Intent, RecipientRef, SwapIntent,
-    TransferIntent,
+    amount_agrees_with_transcript, amount_unit_contradicts, buy_without_payment, plain_swap,
+    swap_paid_in_dollars, Intent, RecipientRef, SwapIntent, TransferIntent,
 };
 pub use numbers::{digits, normalize_dictation};
 
