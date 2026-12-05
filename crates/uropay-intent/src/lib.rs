@@ -6,9 +6,9 @@
 //!   `uropay-chain`, and the model's answer never becomes calldata;
 //! - the Gemini key arrives as bytes from the caller, is used for one request and is
 //!   dropped; nothing here stores it;
-//! - speech never leaves the Mac: only the text of the single command, recognized locally,
-//!   goes to Gemini (ADR 0026) — no audio, address, balance, key or endpoint; transcripts are
-//!   not persisted;
+//! - only the single command goes to Gemini: its text, recognized locally, and its recording
+//!   (ADR 0032) — no other audio, no address, balance, key or endpoint; transcripts and
+//!   recordings are not persisted;
 //! - the model's JSON is re-validated locally by [`Intent::from_model_json`]: unknown
 //!   actions, extra fields, wrong units and ambiguous names are refused, never repaired.
 //!
@@ -29,7 +29,7 @@ pub use intent::{
     amount_agrees_with_transcript, buy_without_payment, Intent, RecipientRef, SwapIntent,
     TransferIntent,
 };
-pub use numbers::digits;
+pub use numbers::{digits, normalize_dictation};
 
 #[cfg(test)]
 mod tests {

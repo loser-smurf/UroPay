@@ -13,7 +13,8 @@
 //!    `uropay_intent::Intent::from_model_json`, its amount is checked against the local
 //!    text, and it is planned by the usual planner.
 //!
-//! Audio never leaves the Mac. Ctrl-C during a recording sends `cancel` to the listener: the
+//! Only the recording of the command itself goes to Gemini, with its text (ADR 0032); nothing
+//! else heard leaves the Mac. Ctrl-C during a recording sends `cancel` to the listener: the
 //! process stays alive until it answers `done`, and no audio is produced. No audio file is
 //! written and no transcript is kept. The listener has no access to the wallet key.
 
@@ -26,6 +27,7 @@ use serde_json::Value;
 use uropay_core::{Config, Error, Result};
 use uropay_voice::frame::{read_frame, OwnedFrame};
 use uropay_voice::ipc::event;
+use uropay_voice::vocabulary::Language;
 
 use crate::cli::{IntentArgs, VoiceArgs};
 use crate::intent;
@@ -52,6 +54,8 @@ pub struct Recording {
     /// Whether the listener heard the numbers of [`Recording::text`] confidently and its two
     /// readings agreed on them (ADR 0028). `false`: an amount is refused.
     pub amount_sure: bool,
+    /// The language the listener heard, for Apple's recognizer (ADR 0030).
+    pub language: Option<Language>,
     samples: Vec<i16>,
 }
 
@@ -308,6 +312,7 @@ impl Listener {
                                         .get("amount_sure")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false),
+                                    language: language_of(&value),
                                     samples,
                                 }),
                                 _ => match value.get("reason").and_then(Value::as_str) {
@@ -435,24 +440,204 @@ pub async fn understand(
     model: &str,
     contacts: Option<&str>,
 ) -> Result<uropay_intent::Intent> {
-    let text = command_text(recording)?;
+    let names = intent::contact_names(contacts);
+    let heard = reading_of(recording, &names)?;
     let key = crate::gemini_key::load()?;
     let client = uropay_intent::Client::new(key, model)?;
-    let names = intent::contact_names(contacts);
-    let heard = LocalText {
-        text: text.to_owned(),
-        amount_sure: recording.amount_sure,
-    };
     understand_checked(&client, &heard, &names).await
 }
 
-/// The local text as it is sent and checked: number words → digits, scrubbed, capped.
+/// The local text as it is sent and checked: amounts as said («$10», «005», number words)
+/// → plain digits, scrubbed, capped.
 pub(crate) fn local_command(text: &str) -> uropay_intent::Transcript {
-    uropay_intent::Transcript::from_untrusted(&uropay_intent::digits(text))
+    uropay_intent::Transcript::from_untrusted(&uropay_intent::normalize_dictation(text))
 }
 
-/// Understands one command the way every voice path does: the local text goes to Gemini,
-/// and the intent must agree with that same local text ([`cross_check`]) — the amount in
+/// `ru` / `en` from a listener event.
+fn language_of(value: &Value) -> Option<Language> {
+    match value.get("language").and_then(Value::as_str) {
+        Some("ru") => Some(Language::Russian),
+        Some("en") => Some(Language::English),
+        _ => None,
+    }
+}
+
+/// The two readings of one command (ADR 0030): Apple's on-device recognizer gives the text,
+/// Vosk's independent text checks the amount. Without Apple's text (no helper, no
+/// permission, no on-device model) the Vosk text is used alone, with its own doubt.
+fn hybrid_reading(
+    vosk: &str,
+    amount_sure: bool,
+    language: Option<Language>,
+    wav: &[u8],
+    names: &[String],
+) -> LocalText {
+    let both_languages = speech_models().len() > 1;
+    if let Some(readings) = apple_text(language, both_languages, wav, names) {
+        let apple = confirmed_reading(readings, vosk);
+        tracing::info!("command text from Apple's on-device recognizer; Vosk checks the amount");
+        return LocalText {
+            text: apple,
+            amount_sure: true,
+            second: Some(vosk.to_owned()),
+            audio: Some(wav.to_vec()),
+        };
+    }
+    LocalText {
+        text: vosk.to_owned(),
+        amount_sure,
+        second: None,
+        audio: Some(wav.to_vec()),
+    }
+}
+
+/// Apple's readings in the language Vosk heard. With both languages on («Auto») and fewer
+/// than two command words in that text, Apple hears the command in the other language too and
+/// the text with more command words wins (ADR 0031), so a wrong guess by Vosk does not turn
+/// Russian speech into English words. One after the other: two recognitions at once fail.
+fn apple_text(
+    language: Option<Language>,
+    both_languages: bool,
+    wav: &[u8],
+    names: &[String],
+) -> Option<Vec<String>> {
+    let first = language?;
+    let mine = crate::apple_speech::transcribe(wav, first, names);
+    let mine_words = mine
+        .as_ref()
+        .map_or(0, |readings| command_words(first, &readings[0]));
+    if !both_languages || mine_words >= 2 {
+        return mine;
+    }
+    let other = match first {
+        Language::Russian => Language::English,
+        Language::English => Language::Russian,
+    };
+    let theirs = crate::apple_speech::transcribe(wav, other, names);
+    // Counts only, never the text.
+    tracing::debug!(
+        ?first,
+        mine_words,
+        mine = mine.is_some(),
+        theirs_words = theirs
+            .as_ref()
+            .map_or(0, |readings| command_words(other, &readings[0])),
+        "Apple heard the command in both languages"
+    );
+    match (mine, theirs) {
+        (Some(mine), Some(theirs)) => {
+            // Vosk's language holds unless the other text clearly carries more of a command.
+            if command_words(other, &theirs[0]) > mine_words + 1 {
+                Some(theirs)
+            } else {
+                Some(mine)
+            }
+        }
+        (mine, theirs) => mine.or(theirs),
+    }
+}
+
+/// Apple's best reading whose numbers the Vosk reading also heard, else Apple's first one.
+///
+/// Apple sometimes glues «ether» to the number («zero point zero one ether» → «0.018») while
+/// its next reading has it right («0.01 ether»); Vosk does not make that error. When Vosk heard
+/// no number there is nothing to choose by, and the first reading stays.
+fn confirmed_reading(readings: Vec<String>, vosk: &str) -> String {
+    let heard: Vec<String> = numbers_in(vosk);
+    let readings: Vec<String> = readings
+        .into_iter()
+        .map(|reading| ether_as_eight(&reading, &heard))
+        .collect();
+    let confirmed = (!heard.is_empty())
+        .then(|| {
+            readings.iter().position(|reading| {
+                let numbers = numbers_in(reading);
+                !numbers.is_empty() && numbers.iter().all(|number| heard.contains(number))
+            })
+        })
+        .flatten()
+        .unwrap_or(0);
+    readings.into_iter().nth(confirmed).unwrap_or_default()
+}
+
+/// Apple writes «zero point one ether» as «0.18»: «eth» heard as «eight». A decimal ending
+/// in 8 with no unit after it becomes «0.1 ether» when Vosk heard exactly «0.1» — two
+/// independent readings then agree, and the card before Touch ID shows the amount.
+fn ether_as_eight(reading: &str, heard: &[String]) -> String {
+    let words: Vec<&str> = reading.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        let unit_follows = words.get(index + 1).is_some_and(|next| {
+            let next = next.to_lowercase();
+            next.starts_with("ether")
+                || next.starts_with("eth")
+                || next.starts_with("эфир")
+                || next.starts_with("dollar")
+                || next.starts_with("usdc")
+                || next.starts_with("cent")
+                || next.starts_with("buck")
+        });
+        let stripped = word.strip_suffix('8').filter(|rest| {
+            rest.contains('.') && !rest.ends_with('.') && heard.iter().any(|number| number == rest)
+        });
+        match stripped {
+            Some(rest) if !unit_follows && !heard.iter().any(|number| number == word) => {
+                out.push(rest.to_owned());
+                out.push("ether".to_owned());
+            }
+            _ => out.push((*word).to_owned()),
+        }
+    }
+    out.join(" ")
+}
+
+/// The numbers in `text` after local normalization, as written («0.01», «10»).
+fn numbers_in(text: &str) -> Vec<String> {
+    local_command(text)
+        .as_str()
+        .split_whitespace()
+        .filter(|word| {
+            word.bytes().any(|b| b.is_ascii_digit())
+                && word.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// How many words of `text`, normalized as it goes to Gemini («100 $» → «100 dollars»), are
+/// command words of `language` (verbs, tokens, units) or numbers.
+fn command_words(language: Language, text: &str) -> usize {
+    let vocabulary = uropay_voice::vocabulary::Vocabulary::for_language(language, &[]);
+    local_command(text)
+        .as_str()
+        .split_whitespace()
+        .filter(|word| {
+            word.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && word.bytes().any(|b| b.is_ascii_digit())
+                || vocabulary.carries_command(word)
+        })
+        .count()
+}
+
+/// The readings of a recording.
+///
+/// # Errors
+///
+/// [`command_text`] errors.
+fn reading_of(recording: &Recording, names: &[String]) -> Result<LocalText> {
+    let vosk = command_text(recording)?;
+    let wav = uropay_voice::wav_16k_mono(&recording.samples, recording.sample_rate);
+    Ok(hybrid_reading(
+        vosk,
+        recording.amount_sure,
+        recording.language,
+        &wav,
+        names,
+    ))
+}
+
+/// Understands one command the way every voice path does: the local text and the recording
+/// go to Gemini (ADR 0032), and the intent must agree with that same local text ([`cross_check`]) — the amount in
 /// Gemini's JSON is checked against digits made on this Mac.
 ///
 /// # Errors
@@ -466,19 +651,68 @@ pub(crate) async fn understand_checked(
     names: &[String],
 ) -> Result<uropay_intent::Intent> {
     let local = local_command(&heard.text);
-    let understood = client.understand_text(&local, names).await?;
-    require_sure_amount(
-        cross_check(understood.intent, Some(&local)),
-        heard.amount_sure,
-    )
+    let understood = client
+        .understand_speech(&local, heard.audio.as_deref(), names)
+        .await?;
+    heard.check(cross_check(understood.intent, Some(&local)))
 }
 
 /// A command recognized on this Mac.
 pub struct LocalText {
-    /// The text as the recognizer heard it.
+    /// The text sent to Gemini: Apple's reading, or Vosk's without it.
     pub text: String,
     /// Whether its numbers were heard confidently (ADR 0028); typed text is sure.
     pub amount_sure: bool,
+    /// The independent second reading (Vosk) when the text is Apple's: the amount must be in
+    /// it too (ADR 0030).
+    pub second: Option<String>,
+    /// The command's recording (16-bit PCM WAV), sent to Gemini with the text (ADR 0032);
+    /// typed text has none. Kept in memory only.
+    pub audio: Option<Vec<u8>>,
+}
+
+impl LocalText {
+    /// Typed text: one reading, nothing to doubt.
+    #[must_use]
+    pub fn typed(text: String) -> Self {
+        Self {
+            text,
+            amount_sure: true,
+            second: None,
+            audio: None,
+        }
+    }
+
+    /// Refuses an amount this reading does not support ([`Error::AmountUnverified`]).
+    fn check(&self, intent: Result<uropay_intent::Intent>) -> Result<uropay_intent::Intent> {
+        require_second_reading(
+            require_sure_amount(intent, self.amount_sure),
+            self.second.as_deref(),
+        )
+    }
+}
+
+/// With two independent readings, the amount must not contradict the second one: Apple
+/// writes «zero point zero one ether» as «0.018», Vosk as «0.01», and such a command is
+/// refused instead of trusted. When the second reading heard no number at all (the small
+/// model often garbles live speech), Apple's amount stands: the card before Touch ID shows
+/// it. A command without an amount passes.
+fn require_second_reading(
+    intent: Result<uropay_intent::Intent>,
+    second: Option<&str>,
+) -> Result<uropay_intent::Intent> {
+    let intent = intent?;
+    if let Some(second) = second {
+        let second = local_command(second);
+        let heard_numbers = second.as_str().bytes().any(|b| b.is_ascii_digit());
+        if intent.amount().is_some()
+            && heard_numbers
+            && !uropay_intent::amount_agrees_with_transcript(&intent, second.as_str())
+        {
+            return Err(Error::AmountUnverified);
+        }
+    }
+    Ok(intent)
 }
 
 /// Refuses an amount the recognizer was not sure of ([`Error::AmountUnverified`]: «repeat
@@ -574,6 +808,9 @@ pub struct Recognition {
     pub intent: Result<uropay_intent::Intent>,
     /// The model's JSON behind `intent`, pretty-printed, when the parser accepted it.
     pub json: Option<String>,
+    /// Who turned the speech into text: `Apple` (on this Mac, Vosk checking the amount) or
+    /// `Vosk` alone.
+    pub heard_by: &'static str,
 }
 
 /// Refuses an intent whose amount disagrees with the digits in the transcript of the same
@@ -620,7 +857,7 @@ pub fn model_for(config: &Config, requested: &str) -> String {
 }
 
 /// Recognition for the settings window and the voice panel: one command, recognized on this
-/// Mac, then one Gemini request with its text. Never plans, signs or sends.
+/// Mac, then one Gemini request with its text and recording. Never plans, signs or sends.
 ///
 /// # Errors
 ///
@@ -636,26 +873,36 @@ pub async fn recognize(
     let recording = record_command(&args, on_event);
     drop(duck);
     let recording = recording?;
-    let local = local_command(command_text(&recording)?);
+    let names = intent::contact_names(None);
+    let heard = reading_of(&recording, &names)?;
+    let local = local_command(&heard.text);
 
     on_event(UNDERSTANDING);
     let key = crate::gemini_key::load()?;
-    let names = intent::contact_names(None);
     let client = uropay_intent::Client::new(key, &model_for(config, &args.model))?;
-    let (intent, json) = match client.understand_text(&local, &names).await {
+    let (intent, json) = match client
+        .understand_speech(&local, heard.audio.as_deref(), &names)
+        .await
+    {
         Ok(understood) => (understood.intent, Some(understood.json)),
         Err(error) => (Err(error), None),
     };
-    let intent = require_sure_amount(cross_check(intent, Some(&local)), recording.amount_sure);
+    let intent = heard.check(cross_check(intent, Some(&local)));
     Ok(Recognition {
         transcript: Ok(local),
         intent,
         json,
+        heard_by: if heard.second.is_some() {
+            "Apple"
+        } else {
+            "Vosk"
+        },
     })
 }
 
 /// Recognizes a 16-bit PCM WAV file on this Mac through the listener (`--transcribe`), for
-/// `uropay intent --audio` and the recognition check. The file never leaves the Mac.
+/// `uropay intent --audio` and the recognition check. With Gemini, the file goes along with
+/// the text (ADR 0032); `--local-only` sends nothing.
 ///
 /// # Errors
 ///
@@ -718,13 +965,21 @@ pub fn transcribe_file(path: &std::path::Path, contacts: Option<&str>) -> Result
         .filter(|text| !text.is_empty())
         .map(ToOwned::to_owned)
         .ok_or(Error::VoiceNoSpeech)?;
-    Ok(LocalText {
-        text,
-        amount_sure: answer
+    // The same file through Apple's on-device recognizer, on this Mac.
+    let wav = std::fs::read(path).map_err(|_| Error::VoiceUnavailable {
+        reason: "cannot read the WAV file (16-bit PCM expected)",
+    })?;
+    let names = intent::contact_names(contacts);
+    Ok(hybrid_reading(
+        &text,
+        answer
             .get("amount_sure")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-    })
+        language_of(&answer),
+        &wav,
+        &names,
+    ))
 }
 
 /// Runs `uropay voice` (plan only; `--record-only`; `--list-devices`).
@@ -755,6 +1010,7 @@ pub async fn run(config: &Config, args: &VoiceArgs) -> Result<()> {
         model: args.model.clone(),
         contacts: args.contacts.clone(),
         understand_only: false,
+        local_only: false,
     };
     intent::run_intent(config, &intent_args, intent).await
 }
@@ -764,6 +1020,115 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
     use super::{levels_of, Levels};
+
+    #[test]
+    fn command_words_count_the_normalized_text() {
+        use super::command_words;
+        use uropay_voice::vocabulary::Language;
+        assert!(command_words(Language::Russian, "Обменяй 100 $ на эфир") >= 3);
+        assert!(command_words(Language::English, "2 dollar nephew") <= 2);
+        assert!(command_words(Language::English, "Swap $1 for ether") >= 3);
+    }
+
+    #[test]
+    fn apple_reading_confirmed_by_vosk_wins() {
+        use super::confirmed_reading;
+        let readings = vec![
+            "send 0.018 to vitalik".to_owned(),
+            "send 0.01 ether to vitalik".to_owned(),
+        ];
+        assert_eq!(
+            confirmed_reading(readings.clone(), "send 0.01 either to video leg"),
+            "send 0.01 ether to vitalik"
+        );
+        // Vosk heard no number: Apple's first reading stays.
+        assert_eq!(
+            confirmed_reading(readings.clone(), "san siro point to either"),
+            "send 0.018 to vitalik"
+        );
+        // «eth» heard as «eight»: Vosk's «0.1» confirms «0.1 ether».
+        assert_eq!(
+            confirmed_reading(
+                vec!["exchange 0.18 for usdc".to_owned()],
+                "exchange 0.1 either for s d c"
+            ),
+            "exchange 0.1 ether for usdc"
+        );
+        assert_eq!(
+            confirmed_reading(
+                vec!["convert 0.018 to dollars".to_owned()],
+                "convert 0.01 either"
+            ),
+            "convert 0.01 ether to dollars"
+        );
+        // Vosk heard «0.18» too, or a unit follows: the number stays.
+        assert_eq!(
+            confirmed_reading(vec!["send 0.18 ether".to_owned()], "send 0.1 either"),
+            "send 0.18 ether"
+        );
+        assert_eq!(
+            confirmed_reading(vec!["send 0.18".to_owned()], "send 0.18"),
+            "send 0.18"
+        );
+        // No reading is confirmed: the first stays, and the amount check refuses it later.
+        assert_eq!(
+            confirmed_reading(readings, "send 5 dollars"),
+            "send 0.018 to vitalik"
+        );
+    }
+
+    #[test]
+    fn with_two_readings_the_amount_must_be_in_both() {
+        use super::{local_command, require_second_reading};
+        use uropay_core::Error;
+        use uropay_intent::Intent;
+
+        let transfer = |amount: &str, token: &str| {
+            Intent::from_model_json(&format!(
+                r#"{{"action":"transfer","recipient":"Vitalik","token":"{token}","amount":"{amount}"}}"#
+            ))
+            .expect("valid")
+        };
+        // Apple: «Send 0.018 to Vitalik»; Vosk: «… point zero one …» → refused.
+        assert_eq!(
+            local_command("Send 0.018 to Vitalik").as_str(),
+            "send 0.018 to vitalik"
+        );
+        assert!(matches!(
+            require_second_reading(
+                Ok(transfer("0.018", "ETH")),
+                Some("san siro point zero one either to video leg")
+            ),
+            Err(Error::AmountUnverified)
+        ));
+        // Apple: «Send $10 to Vitalik»; Vosk: «than ten dollars to video leg» → agreed.
+        assert!(require_second_reading(
+            Ok(transfer("10", "USDC")),
+            Some("than ten dollars to video leg")
+        )
+        .is_ok());
+        // Cents and «X dollars Y» on the Vosk side.
+        assert!(require_second_reading(
+            Ok(transfer("0.5", "USDC")),
+            Some("sent video like fifty cents")
+        )
+        .is_ok());
+        assert!(require_second_reading(
+            Ok(transfer("2.5", "USDC")),
+            Some("then two dollars fifty to vitale")
+        )
+        .is_ok());
+        // Vosk heard no number at all → nothing contradicts Apple's amount.
+        assert!(require_second_reading(Ok(transfer("10", "USDC")), Some("the movie")).is_ok());
+        // Vosk heard another number → refused.
+        assert!(matches!(
+            require_second_reading(Ok(transfer("10", "USDC")), Some("than two dollars")),
+            Err(Error::AmountUnverified)
+        ));
+        // Balance needs no amount; one reading checks nothing more.
+        assert!(require_second_reading(Ok(Intent::Balance), Some("the movie")).is_ok());
+        assert!(require_second_reading(Ok(transfer("10", "USDC")), None).is_ok());
+    }
 
     #[test]
     fn an_amount_the_recognizer_was_not_sure_of_is_refused_and_a_balance_is_not() {

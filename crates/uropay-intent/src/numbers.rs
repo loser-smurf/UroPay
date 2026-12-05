@@ -312,9 +312,192 @@ fn one_and_a_half(word: &str) -> Option<&'static str> {
     matches!(word, "полтора" | "полторы" | "полутора").then_some("1.5")
 }
 
+/// Rewrites how a dictation engine writes amounts into the plain form [`digits`] produces
+/// (ADR 0030). Apple's recognizer writes «$10», «10 $», «$.50», «0,50 $», «3,5»; «ноль ноль
+/// пять» as «005»; «одну тысячную» as «одну 1000-ю».
+///
+/// - an ordinal «10-ю» / «100-х» / «1000-ю» becomes its word, so [`digits`] can read
+///   «ноль целых одну тысячную»;
+/// - «$X», «X $» and «$.X» become «X dollars» («0.X dollars»);
+/// - a decimal comma becomes a dot;
+/// - «1 dollar.50» becomes «1 dollar 50» (read as 1.50 by the amount check);
+/// - a fraction «2 1/2», «1/2», «3/4» becomes «2.5», «0.5», «0.75» (ADR 0031);
+/// - «0.02e» becomes «0.02 ether»;
+/// - a number with leading zeros is read the way it was said: «005» → «0.05», «001» →
+///   «0.01» («ноль ноль один»), never 5 or 1.
+///
+/// Runs [`digits`] at the end, so number words left in the text are converted too.
+#[must_use]
+pub fn normalize_dictation(text: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    for raw in text.split_whitespace() {
+        let lower = raw.to_lowercase();
+        let word = lower.trim_matches(|c: char| matches!(c, ',' | ';' | '!' | '?' | '«' | '»'));
+        let word = word.trim_end_matches('.');
+        if let Some(ordinal) = ordinal_word(word) {
+            words.push(ordinal.to_owned());
+            continue;
+        }
+        if let Some((unit, cents)) = word.split_once('.') {
+            if is_unit(unit) && !cents.is_empty() && cents.bytes().all(|b| b.is_ascii_digit()) {
+                words.push(unit.to_owned());
+                words.push(cents.to_owned());
+                continue;
+            }
+        }
+        // «0.02e»: Apple writes «ether» as «e» after a number.
+        if let Some(amount) = word.strip_suffix('e').filter(|amount| is_amount(amount)) {
+            words.push(plain_amount(amount));
+            words.push("ether".to_owned());
+            continue;
+        }
+        if let Some(fraction) = fraction(word) {
+            match words.last_mut() {
+                Some(whole) if !whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit()) => {
+                    *whole = format!("{whole}{fraction}");
+                }
+                _ => words.push(format!("0{fraction}")),
+            }
+            continue;
+        }
+        if word == "$" {
+            if words.last().is_some_and(|last| is_amount(last)) {
+                words.push("dollars".to_owned());
+            }
+            continue;
+        }
+        if let Some(amount) = word.strip_prefix('$') {
+            let amount = if amount.starts_with('.') {
+                format!("0{amount}")
+            } else {
+                amount.to_owned()
+            };
+            words.push(plain_amount(&amount));
+            words.push("dollars".to_owned());
+            continue;
+        }
+        words.push(plain_amount(word));
+    }
+    digits(&words.join(" "))
+}
+
+fn is_unit(word: &str) -> bool {
+    matches!(
+        word,
+        "dollar" | "dollars" | "buck" | "bucks" | "доллар" | "доллара" | "долларов"
+    )
+}
+
+/// The decimal part a written fraction adds: «1/2» → «.5».
+fn fraction(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "1/2" | "½" => ".5",
+        "1/4" | "¼" => ".25",
+        "3/4" | "¾" => ".75",
+        _ => return None,
+    })
+}
+
+fn ordinal_word(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "10-ю" | "10-я" => "десятую",
+        "10-х" => "десятых",
+        "100-ю" | "100-я" => "сотую",
+        "100-х" => "сотых",
+        "1000-ю" | "1000-я" => "тысячную",
+        "1000-х" => "тысячных",
+        _ => return None,
+    })
+}
+
+fn is_amount(word: &str) -> bool {
+    word.bytes().any(|b| b.is_ascii_digit())
+        && word.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// «0,50» → «0.50»; «005» → «0.05». Anything else unchanged.
+fn plain_amount(word: &str) -> String {
+    let word = if word.bytes().all(|b| b.is_ascii_digit() || b == b',')
+        && word.bytes().filter(|&b| b == b',').count() == 1
+        && !word.starts_with(',')
+        && !word.ends_with(',')
+    {
+        word.replace(',', ".")
+    } else {
+        word.to_owned()
+    };
+    if word.len() >= 2 && word.starts_with('0') && word.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("0.{}", &word[1..]);
+    }
+    word
+}
+
 #[cfg(test)]
 mod tests {
-    use super::digits;
+    use super::{digits, normalize_dictation};
+
+    #[test]
+    fn dictated_amounts_read_as_they_were_said() {
+        assert_eq!(
+            normalize_dictation("Send $10 to Vitalik"),
+            "send 10 dollars to vitalik"
+        );
+        assert_eq!(
+            normalize_dictation("Send Vitali $.50"),
+            "send vitali 0.50 dollars"
+        );
+        assert_eq!(
+            normalize_dictation("send 1 dollar.50 to vitalik"),
+            "send 1 dollar 50 to vitalik"
+        );
+        assert_eq!(
+            normalize_dictation("sent 2 1/2 dollars to vitalik"),
+            "sent 2.5 dollars to vitalik"
+        );
+        assert_eq!(normalize_dictation("send 3/4 dollars"), "send 0.75 dollars");
+        assert_eq!(
+            normalize_dictation("cell 0.02e for dollars"),
+            "cell 0.02 ether for dollars"
+        );
+        assert_eq!(
+            normalize_dictation("Swap $0.1 to ether"),
+            "swap 0.1 dollars to ether"
+        );
+        assert_eq!(
+            normalize_dictation("Переведи Виталику 10 $"),
+            "переведи виталику 10 dollars"
+        );
+        assert_eq!(
+            normalize_dictation("Переведи Виталику 0,50 $"),
+            "переведи виталику 0.50 dollars"
+        );
+        assert_eq!(
+            normalize_dictation("Переведи Виталику 3,5 доллара"),
+            "переведи виталику 3.5 доллара"
+        );
+        assert_eq!(
+            normalize_dictation("Отправь Виталику 005 эфира"),
+            "отправь виталику 0.05 эфира"
+        );
+        assert_eq!(
+            normalize_dictation("Переведи Виталику 001 эр"),
+            "переведи виталику 0.01 эр"
+        );
+        assert_eq!(
+            normalize_dictation("Поменяй ноль целых одну 1000-ю эфира на доллары"),
+            "поменяй 0.001 эфира на доллары"
+        );
+        assert_eq!(
+            normalize_dictation("Send one and a half dollars"),
+            "send 1.5 dollars"
+        );
+        // A lone «$» with nothing before it is dropped, not turned into an amount.
+        assert_eq!(normalize_dictation("show $ balance"), "show balance");
+        assert_eq!(
+            normalize_dictation("Send 0.018 to Vitalik"),
+            "send 0.018 to vitalik"
+        );
+    }
 
     #[test]
     fn whole_numbers_in_every_case_form() {

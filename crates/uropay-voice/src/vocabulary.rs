@@ -401,6 +401,17 @@ impl Vocabulary {
     }
 }
 
+/// The Russian spoken forms of every contact name («Vitalik» → «виталик», «виталику», …),
+/// for recognizers that accept hints (ADR 0030).
+#[must_use]
+pub fn russian_name_forms(contact_names: &[String]) -> Vec<String> {
+    let forms: BTreeSet<String> = contact_names
+        .iter()
+        .flat_map(|name| name_forms(name))
+        .collect();
+    forms.into_iter().collect()
+}
+
 /// The Russian spoken forms of one contact name: lowercase words, Latin letters
 /// transliterated, the common case endings added («Vitalik» → «виталик», «виталику», …).
 fn name_forms(name: &str) -> Vec<String> {

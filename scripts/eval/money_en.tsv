@@ -1,0 +1,43 @@
+# Transfers and swaps in English: verbs, amounts, word order (ADR 0031).
+#   VOICE=Samantha ./scripts/eval_local.sh scripts/eval/money_en.tsv
+# The recipient «Vitalik» is a contact in the address book.
+# --- dollar transfers
+Send ten dollars to Vitalik	transfer 10 USDC -> Vitalik
+Send Vitalik fifteen dollars	transfer 15 USDC -> Vitalik
+Pay Vitalik twenty dollars	transfer 20 USDC -> Vitalik
+Transfer three dollars to Vitalik	transfer 3 USDC -> Vitalik
+Give Vitalik seven bucks	transfer 7 USDC -> Vitalik
+Send twelve dollars to Vitalik	transfer 12 USDC -> Vitalik
+Send forty two dollars to Vitalik	transfer 42 USDC -> Vitalik
+Send one hundred dollars to Vitalik	transfer 100 USDC -> Vitalik
+Send five USDC to Vitalik	transfer 5 USDC -> Vitalik
+Send a dollar to Vitalik	transfer 1 USDC -> Vitalik
+# --- fractions
+Send one dollar fifty to Vitalik	transfer 1.5 USDC -> Vitalik
+Send two and a half dollars to Vitalik	transfer 2.5 USDC -> Vitalik
+Send seventy five cents to Vitalik	transfer 0.75 USDC -> Vitalik
+Send Vitalik zero point five dollars	transfer 0.5 USDC -> Vitalik
+Send Vitalik fifty cents	transfer 0.5 USDC -> Vitalik
+# --- ether transfers
+Send zero point zero one ether to Vitalik	transfer 0.01 ETH -> Vitalik
+Send Vitalik zero point zero five ether	transfer 0.05 ETH -> Vitalik
+Send zero point two ether to Vitalik	transfer 0.2 ETH -> Vitalik
+Send one ether to Vitalik	transfer 1 ETH -> Vitalik
+Send zero point zero zero one ether to Vitalik	transfer 0.001 ETH -> Vitalik
+# --- dollars to ether
+Swap ten dollars to ether	swap 10 USDC -> ETH
+Swap five dollars for ether	swap 5 USDC -> ETH
+Exchange twenty dollars for ether	swap 20 USDC -> ETH
+Convert fifteen dollars to ether	swap 15 USDC -> ETH
+Buy ether with ten dollars	swap 10 USDC -> ETH
+Buy two dollars of ether	swap 2 USDC -> ETH
+Swap one and a half dollars to ether	swap 1.5 USDC -> ETH
+Swap seventy five cents to ether	swap 0.75 USDC -> ETH
+Trade one hundred dollars for ether	swap 100 USDC -> ETH
+Swap one dollar for ether	swap 1 USDC -> ETH
+# --- ether to dollars
+Sell zero point zero one ether	swap 0.01 ETH -> USDC
+Sell zero point zero two ether for dollars	swap 0.02 ETH -> USDC
+Swap zero point zero five ether to dollars	swap 0.05 ETH -> USDC
+Exchange zero point one ether for USDC	swap 0.1 ETH -> USDC
+Convert zero point zero one ether to dollars	swap 0.01 ETH -> USDC

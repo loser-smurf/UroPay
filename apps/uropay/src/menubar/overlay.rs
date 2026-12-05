@@ -674,7 +674,7 @@ impl Overlay {
         if let Some(said) = self.said.as_deref().filter(|s| !s.trim().is_empty()) {
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new(format!("«{said}»"))
+                    RichText::new(format!("«{said}"))
                         .font(theme::regular(12.0))
                         .color(p.tertiary)
                         .italics(),
@@ -889,11 +889,12 @@ async fn operate(
     })
     .await?;
 
+    // Who heard it, after the text: tells a live misrecognition by Apple from one by Vosk.
     let said = recognition
         .transcript
         .as_ref()
         .ok()
-        .map(ToString::to_string);
+        .map(|said| format!("{said}» · {}", recognition.heard_by));
     let _ = to_panel.send(Msg::Heard {
         said,
         json: recognition.json.clone(),

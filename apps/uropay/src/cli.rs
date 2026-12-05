@@ -139,6 +139,10 @@ pub struct IntentArgs {
     /// Used by `scripts/eval_intent.sh` to measure recognition.
     #[arg(long)]
     pub understand_only: bool,
+    /// With `--audio`: print what was recognized on this Mac (the text and the second
+    /// reading) and stop. Nothing goes to Gemini.
+    #[arg(long, requires = "audio")]
+    pub local_only: bool,
 }
 
 /// Arguments of `uropay contacts`.

@@ -11,6 +11,9 @@
 #   BIN=path/to/uropay ./scripts/eval_intent.sh
 #   DELAY=1 ./scripts/eval_intent.sh          # shorter pause (paid tier)
 #   MODEL=gemini-3.5-flash ./scripts/eval_intent.sh   # compare another model
+#
+# With the signed bundle the text comes from Apple's on-device recognizer and Vosk checks
+# the amount (ADR 0030), exactly as in the menu bar; a bare binary uses Vosk alone.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -23,6 +26,9 @@ DELAY="${DELAY:-5}"
 MODEL="${MODEL:-}"
 
 [[ -x "$BIN" ]] || { echo "no $BIN: run ./scripts/run.sh first" >&2; exit 1; }
+# The bundle around BIN, if any (ADR 0030): started through `open`, never directly.
+APP=""
+[[ "$BIN" == *.app/Contents/MacOS/* ]] && APP="${BIN%%/Contents/MacOS/*}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -37,7 +43,15 @@ while IFS=$'\t' read -r phrase expected || [[ -n "$phrase" ]]; do
 
     model_args=()
     [[ -n "$MODEL" ]] && model_args=(--model "$MODEL")
-    if got="$(RUST_LOG=error "$BIN" intent --audio "$wav" --understand-only "${model_args[@]+"${model_args[@]}"}" 2>"$work/err")"; then
+    if [[ -n "$APP" ]]; then
+        # Through LaunchServices, so UroPay itself is the process macOS asks about speech
+        # recognition: Apple's on-device recognizer then takes part, as in the menu bar.
+        : >"$work/out"
+        RUST_LOG=error open -W -n --stdout "$work/out" --stderr "$work/err" "$APP" \
+            --args intent --audio "$wav" --understand-only "${model_args[@]+"${model_args[@]}"}"
+        got="$(tr -d '\r' <"$work/out" | tail -1)"
+        [[ -n "$got" ]] || got="error: $(grep -E '^uropay:' "$work/err" | tail -1 | sed 's/^uropay: //')"
+    elif got="$(RUST_LOG=error "$BIN" intent --audio "$wav" --understand-only "${model_args[@]+"${model_args[@]}"}" 2>"$work/err")"; then
         :
     else
         got="error: $(grep -E '^uropay:' "$work/err" | tail -1 | sed 's/^uropay: //')"

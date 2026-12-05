@@ -1403,7 +1403,7 @@ fn describe_recording(l: &Labels, recording: &voice::Recording) -> String {
 fn describe_recognition(l: &Labels, locale: Locale, recognition: &voice::Recognition) -> String {
     let said = match &recognition.transcript {
         Ok(transcript) if transcript.is_empty() => format!("{}: —", l.you_said),
-        Ok(transcript) => format!("{}: «{transcript}»", l.you_said),
+        Ok(transcript) => format!("{} ({}): «{transcript}»", l.you_said, recognition.heard_by),
         Err(error) => format!("{}: {}", l.transcript_failed, error.localized(locale)),
     };
     let meant = match &recognition.intent {
@@ -1543,10 +1543,11 @@ mod tests {
                 r#"{"action":"transfer","recipient":"Виталик","token":"USDC","amount":"10"}"#,
             ),
             json: Some("{\"action\": \"transfer\"}".to_owned()),
+            heard_by: "Apple",
         };
         let text = describe_recognition(l, Locale::Ru, &said);
         assert!(
-            text.contains("Вы сказали: «переведи виталику 10 долларов»"),
+            text.contains("Вы сказали (Apple): «переведи виталику 10 долларов»"),
             "{text}"
         );
         assert!(
@@ -1563,6 +1564,7 @@ mod tests {
                 reason: "unsupported action",
             }),
             json: None,
+            heard_by: "Vosk",
         };
         let text = describe_recognition(l, Locale::Ru, &half);
         assert!(text.contains(l.transcript_failed), "{text}");

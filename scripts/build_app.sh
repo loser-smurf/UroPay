@@ -105,11 +105,22 @@ else
     VOSK_LIB_DIR="$VOSK_LIB" cargo build --release -q -p voice-listener --features wake
 fi
 
+# Apple's on-device speech recognizer, as a small Swift helper (ADR 0030): Rust needs no
+# `unsafe` for the Speech framework. Without swiftc the app falls back to Vosk alone.
+SPEECH_HELPER=""
+if command -v swiftc >/dev/null; then
+    swiftc -O apps/uropay-speech/main.swift -o "$WORK/uropay-speech"
+    SPEECH_HELPER="$WORK/uropay-speech"
+else
+    echo "build_app: no swiftc; commands are recognized by Vosk only" >&2
+fi
+
 # --- 4. Bundle ----------------------------------------------------------------------------
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/uropay target/release/voice-listener "$APP/Contents/MacOS/"
+[[ -n "$SPEECH_HELPER" ]] && cp "$SPEECH_HELPER" "$APP/Contents/MacOS/uropay-speech"
 cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
 if [[ -n "$VOSK_LIB" ]]; then
     mkdir -p "$APP/Contents/Frameworks"
@@ -134,6 +145,8 @@ cat >"$APP/Contents/Info.plist" <<PLIST
     <string>UroPay reads names, notes and URLs from Contacts when you press Import, to find wallet addresses and .eth names.</string>
     <key>NSContactsUsageDescription</key>
     <string>UroPay reads names, notes and URLs from Contacts when you press Import, to find wallet addresses and .eth names.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>UroPay turns your spoken command into text on this Mac only (on-device recognition). The audio is not saved and not sent anywhere.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>UroPay listens for “Uro” on this Mac and then records one spoken command. Audio is not saved; only the command after “Uro” is sent for recognition.</string>
 </dict>
@@ -164,6 +177,9 @@ if [[ -f "$APP/Contents/Frameworks/libvosk.dylib" ]]; then
     codesign --force --timestamp=none --sign "$IDENTITY" "$APP/Contents/Frameworks/libvosk.dylib"
 fi
 codesign --force --timestamp=none --sign "$IDENTITY" "$APP/Contents/MacOS/voice-listener"
+if [[ -f "$APP/Contents/MacOS/uropay-speech" ]]; then
+    codesign --force --timestamp=none --sign "$IDENTITY" "$APP/Contents/MacOS/uropay-speech"
+fi
 codesign --force --timestamp=none --sign "$IDENTITY" --entitlements "$ENTITLEMENTS" "$APP"
 codesign --verify --deep --strict "$APP"
 

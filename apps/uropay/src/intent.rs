@@ -86,10 +86,7 @@ pub(crate) async fn understand(
     // The command as text: recognized on this Mac from the WAV file, or given as is.
     let heard = match (&args.audio, &args.text) {
         (Some(audio), _) => crate::voice::transcribe_file(Path::new(audio), Some(&book))?,
-        (None, Some(text)) => crate::voice::LocalText {
-            text: text.clone(),
-            amount_sure: true,
-        },
+        (None, Some(text)) => crate::voice::LocalText::typed(text.clone()),
         (None, None) => {
             return Err(Error::IntentInvalid {
                 reason: "no command: give --audio, --text or --response",
@@ -217,6 +214,21 @@ pub(crate) fn canonical(intent: &Intent) -> String {
 /// Any validation, resolution, RPC or Gemini error. Nothing here can sign or send, so every
 /// error leaves the wallet untouched.
 pub async fn run(config: &Config, args: &IntentArgs) -> Result<()> {
+    if args.local_only {
+        if let Some(audio) = &args.audio {
+            let heard = crate::voice::transcribe_file(Path::new(audio), args.contacts.as_deref())?;
+            let shown = serde_json::json!({
+                "text": crate::voice::local_command(&heard.text).as_str(),
+                "second": heard
+                    .second
+                    .as_deref()
+                    .map(|second| crate::voice::local_command(second).as_str().to_owned()),
+                "amount_sure": heard.amount_sure,
+            });
+            println!("{shown}");
+            return Ok(());
+        }
+    }
     if args.understand_only {
         let line = match understand(config, args, &config::default_data_dir()?).await {
             Ok(intent) => canonical(&intent),

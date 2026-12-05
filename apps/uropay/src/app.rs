@@ -58,6 +58,7 @@ pub async fn run(config: &Config, args: &AppArgs) -> Result<()> {
                 model: args.model.clone(),
                 contacts: args.contacts.clone(),
                 understand_only: false,
+                local_only: false,
             };
             intent::understand(config, &intent_args, &config::default_data_dir()?).await?
         }

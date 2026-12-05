@@ -77,6 +77,8 @@ pub struct Heard {
     pub amount_sure: bool,
     /// Whether the text came from the grammar pass; logged, never sent.
     pub from_grammar: bool,
+    /// The language of the model that heard it, when known.
+    pub language: Option<Language>,
 }
 
 /// Recognizes `samples` once, freely or bound to `grammar`; [`UNKNOWN`] words are dropped.
@@ -181,6 +183,7 @@ pub fn transcribe_best(
                     text: text_of(&bound),
                     amount_sure: true,
                     from_grammar: true,
+                    language: Some(language),
                 });
             }
             // Two confident readings of one audio with different numbers: neither amount
@@ -193,6 +196,7 @@ pub fn transcribe_best(
         text: text_of(&words),
         amount_sure: !readings_disagree,
         from_grammar: false,
+        language: speech.language,
     })
 }
 

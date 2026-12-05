@@ -23,8 +23,8 @@
 //!
 //! **Speech to text** (`--speech-model <dir>`, same feature and model, ADR 0026): after a
 //! command is recorded, the same Vosk model recognizes exactly the recorded audio and puts the
-//! text in the `done` event as `text`. Only that text goes on to Gemini; audio never leaves
-//! the Mac. `--transcribe <file.wav>` does the same for a 16-bit PCM WAV file and answers one
+//! text in the `done` event as `text`. The app sends that text and the recorded command to
+//! Gemini (ADR 0032); audio before or instead of a command never leaves the Mac. `--transcribe <file.wav>` does the same for a 16-bit PCM WAV file and answers one
 //! `transcript` event (for `uropay intent --audio` and the recognition check).
 
 #![allow(clippy::print_stdout)]
@@ -112,6 +112,8 @@ fn load_speech_models(dirs: &[std::path::PathBuf]) -> Vec<SpeechModel> {
 struct CommandText {
     text: String,
     amount_sure: bool,
+    /// `ru` or `en`: the language the app asks Apple's recognizer for (ADR 0030).
+    language: Option<&'static str>,
 }
 
 #[cfg(feature = "wake")]
@@ -131,6 +133,10 @@ fn text_of(
     Some(CommandText {
         text: heard.text,
         amount_sure: heard.amount_sure,
+        language: heard.language.map(|language| match language {
+            uropay_voice::vocabulary::Language::Russian => "ru",
+            uropay_voice::vocabulary::Language::English => "en",
+        }),
     })
 }
 
@@ -387,6 +393,7 @@ fn record_one(
                 "dropped_chunks": dropped,
                 "text": heard.as_ref().map(|heard| heard.text.as_str()),
                 "amount_sure": heard.as_ref().is_some_and(|heard| heard.amount_sure),
+                "language": heard.as_ref().and_then(|heard| heard.language),
             }));
             Ok(0)
         }
@@ -419,6 +426,7 @@ fn transcribe_file(
         "event": event::TRANSCRIPT,
         "text": heard.as_ref().map(|heard| heard.text.as_str()),
         "amount_sure": heard.as_ref().is_some_and(|heard| heard.amount_sure),
+        "language": heard.as_ref().and_then(|heard| heard.language),
     }));
     Ok(0)
 }

@@ -14,6 +14,7 @@
 //! tell a security stop from a network hiccup without parsing text.
 
 mod app;
+mod apple_speech;
 mod cli;
 mod contacts;
 mod flow;
