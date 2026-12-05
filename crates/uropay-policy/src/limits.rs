@@ -184,7 +184,7 @@ impl LimitsStore {
     /// # Errors
     ///
     /// [`Error::LimitExceededDaily`] when the limit cannot cover the reserve, plus the
-    /// errors of [`LimitsStore::load`] and [`LimitsStore::save`].
+    /// errors of [`LimitsStore::load`] and of saving the limits.
     pub fn reserve(&self, now_unix: u64, cents: UsdCents, daily: UsdCents) -> Result<DayState> {
         let mut state = self.load(now_unix)?;
 

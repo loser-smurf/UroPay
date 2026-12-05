@@ -21,14 +21,12 @@
 //! Live microphone access is the only part that needs a real machine, and it lives in
 //! `apps/voice-listener`.
 
-pub mod condition;
 pub mod frame;
 pub mod ipc;
 pub mod recorder;
 pub mod vocabulary;
 pub mod wake;
 
-pub use condition::{condition, to_send_rate, SEND_RATE};
 pub use frame::{read_frame, read_wav_i16, wav_16k_mono, write_frame, Frame, OwnedFrame};
 pub use ipc::Control;
 pub use recorder::{

@@ -55,26 +55,6 @@ impl Route {
         out
     }
 
-    /// Path for `exactOutput`: the same route read from the output token back.
-    #[must_use]
-    pub fn encode_reversed(&self) -> Vec<u8> {
-        let mut tokens = self.tokens.clone();
-        tokens.reverse();
-        let mut fees = self.fees.clone();
-        fees.reverse();
-        Self { tokens, fees }.encode()
-    }
-
-    /// Total pool fee in parts per million, compounded over the hops (rounded down at each
-    /// hop, so the result never understates the fee).
-    #[must_use]
-    pub fn fee_ppm(&self) -> u64 {
-        let kept = self.fees.iter().fold(1_000_000u64, |kept, &fee| {
-            kept * (1_000_000 - u64::from(fee)) / 1_000_000
-        });
-        1_000_000 - kept
-    }
-
     /// Number of pools on the route.
     #[must_use]
     pub fn hops(&self) -> usize {
@@ -176,18 +156,6 @@ mod tests {
         assert_eq!(&path[43..46], &[0x00, 0x01, 0xf4]); // 500
         assert_eq!(&path[46..], b.as_slice());
         assert_eq!(route.hops(), 2);
-
-        let reversed = route.encode_reversed();
-        assert_eq!(&reversed[..20], b.as_slice());
-        assert_eq!(&reversed[20..23], &[0x00, 0x01, 0xf4]);
-    }
-
-    #[test]
-    fn the_fee_compounds_over_hops() {
-        let one = Route::new(vec![Address::ZERO, Address::ZERO], vec![3_000]).expect("one");
-        assert_eq!(one.fee_ppm(), 3_000);
-        let two = Route::new(vec![Address::ZERO; 3], vec![3_000, 500]).expect("two"); // 1 − 0.997·0.9995
-        assert_eq!(two.fee_ppm(), 3_499);
     }
 
     #[test]

@@ -374,11 +374,7 @@ pub fn amount_agrees_with_transcript(intent: &Intent, transcript: &str) -> bool 
     let Some(amount) = intent.amount() else {
         return true;
     };
-    let words: Vec<String> = transcript
-        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
-        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
-        .filter(|word| !word.is_empty())
-        .collect();
+    let words = words(transcript);
     if !words.iter().any(|word| is_number(word)) {
         return says_a_number(transcript);
     }
@@ -397,11 +393,7 @@ pub fn amount_unit_contradicts(intent: &Intent, transcript: &str) -> bool {
     let Some(amount) = intent.amount() else {
         return false;
     };
-    let words: Vec<String> = transcript
-        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
-        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
-        .filter(|word| !word.is_empty())
-        .collect();
+    let words = words(transcript);
     let mut own = false;
     let mut other = false;
     for (index, word) in words.iter().enumerate() {
@@ -435,11 +427,7 @@ pub fn swap_paid_in_dollars(intent: &Intent, transcript: &str) -> Option<Intent>
     if swap.token_in != Token::Eth {
         return None;
     }
-    let words: Vec<String> = transcript
-        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
-        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
-        .filter(|word| !word.is_empty())
-        .collect();
+    let words = words(transcript);
     const DIRECTION_VERBS: [&str; 10] = [
         "купи",
         "купить",
@@ -503,11 +491,7 @@ pub fn plain_swap(transcript: &str) -> Option<Intent> {
         "сменить",
     ];
     const DIRECTION_VERBS: [&str; 6] = ["продай", "продать", "sell", "cell", "buy", "purchase"];
-    let words: Vec<String> = transcript
-        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
-        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
-        .filter(|word| !word.is_empty())
-        .collect();
+    let words = words(transcript);
     if !words.iter().any(|word| SWAP_VERBS.contains(&word.as_str()))
         || words.iter().any(|word| {
             DIRECTION_VERBS.contains(&word.as_str()) || BUY_VERBS.contains(&word.as_str())
@@ -542,6 +526,15 @@ pub fn plain_swap(transcript: &str) -> Option<Intent> {
         amount_in,
         slippage_bps: DEFAULT_SLIPPAGE_BPS,
     }))
+}
+
+/// The words of a transcript, lowercase, numbers kept whole («0.01», «2,5»).
+fn words(transcript: &str) -> Vec<String> {
+    transcript
+        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
+        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
 /// The token a unit word names, as heard by either recognizer.
@@ -633,11 +626,7 @@ fn heard_amounts(words: &[String], token: Token) -> Vec<alloy_primitives::U256> 
 /// pay was not said and the command is incomplete.
 #[must_use]
 pub fn buy_without_payment(transcript: &str) -> bool {
-    let words: Vec<String> = transcript
-        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
-        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
-        .filter(|word| !word.is_empty())
-        .collect();
+    let words = words(transcript);
     let Some(verb) = words
         .iter()
         .position(|word| BUY_VERBS.contains(&word.as_str()))

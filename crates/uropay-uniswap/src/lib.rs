@@ -8,7 +8,7 @@
 //! - calldata for SwapRouter02, including the exact approve and the deadline-bound
 //!   multicall ([`plan_swap`], [`swap_calldata`]);
 //! - an immutable [`SwapPlan`] with an operation ID and a five-minute expiry;
-//! - read-only simulation with an honest "approve required" answer ([`simulate`]).
+//! - read-only simulation with an honest "approve required" answer ([`simulate()`]).
 //!
 //! Nothing here signs, sends, touches the key or reads the model's output. The plan is a
 //! value, and stage 4 is the only place that may turn it into a transaction.

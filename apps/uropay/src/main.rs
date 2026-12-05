@@ -184,7 +184,7 @@ async fn check(config: &Config) -> Result<()> {
 
 /// Reads the stored address (no key, no prompt) and prints balances and nonce.
 ///
-/// A missing wallet is [`Error::KeyNotFound`], not an empty balance: "no wallet" and
+/// A missing wallet is [`uropay_core::Error::KeyNotFound`], not an empty balance: "no wallet" and
 /// "zero on the wallet" must not look the same.
 async fn balance(config: &Config) -> Result<()> {
     let state = StateFile::default_path()?;

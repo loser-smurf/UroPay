@@ -3,8 +3,8 @@
 //! The rule of this module is what it refuses to claim. A token contract can lie in its
 //! `symbol`, take a fee on transfer, limit who may send it or change its rules later; none
 //! of that is verifiable from a single read. So a token added here is always
-//! [`Risk::Unverified`] unless a check explicitly failed, in which case it is [`Risk::Suspicious`]
-//! and is not added at all.
+//! [`Risk::Unverified`] unless a check explicitly failed, in which case it is not added at
+//! all.
 //!
 //! Address checks are strict: a custom token must be a non-zero EIP-55 address, distinct
 //! from the built-in tokens and from other entries. Nothing here invents an address.
@@ -63,9 +63,10 @@ impl CustomToken {
     ///
     /// # Errors
     ///
-    /// [`Error::ConnectionsInvalid`] is not used here; [`Error::ContactsInvalid`] is not
-    /// either: the token contract is checked by the caller, and this only enforces the
-    /// shape (symbol, name, decimals, address).
+    /// [`Error::InvalidAddress`] and the like for a bad address, [`Error::TokenMismatch`] for
+    /// a built-in token or a bad name, [`Error::UnknownToken`] for a bad symbol and
+    /// [`Error::TooManyDecimals`]. Only the shape is checked here (symbol, name, decimals,
+    /// address); the token contract is checked by the caller.
     pub fn new(
         address: &str,
         symbol: &str,

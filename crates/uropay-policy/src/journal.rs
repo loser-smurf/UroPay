@@ -220,7 +220,7 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// The errors of [`Journal::load`] and [`Journal::save`].
+    /// The errors of [`Journal::load`] and of saving the journal.
     pub fn upsert(&self, record: OperationRecord) -> Result<()> {
         let mut records = self.load()?;
 
