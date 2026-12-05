@@ -2189,3 +2189,77 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
 - Проверки: fmt ok; clippy `-D warnings` ok (workspace и `voice-listener --features wake`);
   `cargo test --workspace` — 439 passed, 0 failed.
 - **Не проверено:** живой микрофон, пауза и гистерезис на реальном голосе.
+
+### 2026-12-05 — адрес обозревателя вместо RPC-узла
+
+- Ошибка из меню: «malformed RPC response: not a JSON-RPC envelope: <!doctype html>…».
+  Причина: в настройках был записан `rpc_url = https://sepolia.etherscan.io`. Это
+  обозреватель блоков, а не узел JSON-RPC.
+- Сделано:
+  - ошибка `RpcNotJsonRpc` (en/ru): на HTML-ответ узла выводится понятное сообщение вместо
+    содержимого страницы;
+  - `config::rpc_url_is_explorer` (etherscan.io, blockscout.com, routescan.io,
+    otterscan.io): такой адрес отклоняется при сохранении в окне и в `uropay settings`.
+    Файл, где адрес уже записан, по-прежнему загружается;
+  - в локальном конфиге разработчика `rpc_url` очищен, используется узел по умолчанию
+    PublicNode (`eth_chainId` = `0xaa36a7`).
+- Проверено:
+  - `uropay balance` через бандл возвращает баланс;
+  - `uropay settings --rpc-url https://sepolia.etherscan.io` отклоняется с новым
+    сообщением;
+  - fmt ok; clippy ok (workspace и `voice-listener --features wake`);
+    `cargo test --workspace` — 440 passed, 0 failed.
+- Следом: при пустом `rpc_url` плашка просила «Sepolia RPC needed» и не показывала
+  портфель. Баланс и операции брали адрес через `rpc_endpoint()` и при пустом поле
+  использовали узел по умолчанию, а `uropay_portfolio::fetch` требовал явно записанный
+  `rpc_url`. Теперь и он использует `config.rpc_endpoint()`; `connect` по-прежнему
+  сверяет chain ID. `uropay config` пишет «default (PublicNode)» вместо «not configured».
+  Проверено: `uropay portfolio --refresh`, затем `uropay portfolio` показывает ETH, USDC
+  и «updated 9 s ago»; `cargo test --workspace` — 440 passed, 0 failed.
+
+### 2026-12-05 — с записью решает Gemini (ADR 0037, задание 040)
+
+- Жалоба: живая «send vitalik 1 dollar» распознаётся плохо. Синтез тремя голосами
+  понимался верно; журналов на диске нет, причину живого отказа подтвердить нельзя.
+- `LocalText::check`: при наличии записи сумму, токен и получателя решает Gemini.
+  Расхождения Apple и Vosk и неуверенность Vosk не приводят к отказу. Остались
+  `require_amount_unit` и `require_paid_side`; набранный текст проверяется как прежде.
+- Инструкция для запроса с записью: запись главная, имена сопоставляются по звучанию.
+  AGENTS.md §3 п. 11 обновлён.
+- `eval_intent.sh` с одним запросом с записью: en Samantha 40/42, en Daniel 40/42,
+  ru Milena 47/47. Ошибки: «не назван получатель» ×3, одна — получатель Juan.
+
+### 2026-12-05 — два запроса: gemini-3.5-transcribe, затем намерение (ADR 0038, задание 041)
+
+- Модель `gemini-3.5-transcribe` существует; на JSON-режим отвечает HTTP 400.
+- Сделано:
+  - `Client::transcribe` и `transcribe_body`, `TRANSCRIBE_MODEL`;
+  - `ask_gemini`: распознавание → понимание текста (Apple — второе прочтение); запасные
+    пути — запрос с записью, затем текст с Mac;
+  - `model_for` не отдаёт модель распознавания для понимания (в настройках разработчика
+    была выбрана именно она);
+  - подсказка о модели в настройках.
+- По одной фразе: «send vitalik 1 dollar», «Send one ether to Vitalik» и «Give Vitalik seven
+  bucks» понимаются верно.
+- Полный прогон упёрся в квоту: 20 из первых 21 верно, одна ошибка — «juan», которого нет в
+  книге; дальше — «rate limit exceeded». Полный замер после восстановления квоты не сделан.
+- Проверки: fmt ok; clippy `-D warnings` ok (workspace и `voice-listener --features wake`);
+  `cargo test --workspace` — 443 passed, 0 failed.
+- **Не проверено:** живой микрофон; время двух запросов.
+
+### 2026-12-05 — возврат к одному запросу с записью (отмена ADR 0038)
+
+- Вопрос разработчика: скорость сильно упала, может, оставить голос и запрос в одном
+  запросе?
+- Свежий замер невозможен: квота Gemini исчерпана на всех моделях (прогоны и два запроса на
+  команду). По прежним замерам один запрос с записью отвечал за 1,3–1,9 с. Два запроса идут
+  последовательно и тратят квоту вдвое быстрее; выгода по точности не доказана (один запрос:
+  40/42, 40/42, 47/47).
+- Сделано:
+  - `ask_gemini` — снова один запрос (текст, второе прочтение, запись), запасной — текст;
+  - `Client::transcribe`, `transcribe_body` и их тест удалены;
+  - осталась защита `model_for`: `gemini-3.5-transcribe` не используется для понимания;
+  - подсказка о модели в настройках, AGENTS.md §3 п. 11, статус ADR 0038.
+- Проверки: fmt ok; clippy ok (workspace и `voice-listener --features wake`);
+  `cargo test --workspace` — 442 passed, 0 failed.
+- **Не проверено:** время ответа и точность после восстановления квоты, живой микрофон.
