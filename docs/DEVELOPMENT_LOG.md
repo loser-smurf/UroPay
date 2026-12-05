@@ -2263,3 +2263,30 @@ uropay swap --amount 0.01           # 4.11: ETH → USDC
 - Проверки: fmt ok; clippy ok (workspace и `voice-listener --features wake`);
   `cargo test --workspace` — 442 passed, 0 failed.
 - **Не проверено:** время ответа и точность после восстановления квоты, живой микрофон.
+
+### 2026-12-05 — рефакторинг перед MVP (задание 043)
+
+- Поиск мёртвого кода: публичные элементы, на которые нет ссылок вне тестов, и
+  неиспользуемые зависимости.
+- Удалено:
+  - `uropay-voice::condition`: выравнивание громкости и пересэмплирование от старого пути
+    отправки звука, нигде не вызывалось, 143 строки и его тесты;
+  - `Route::encode_reversed` и `Route::fee_ppm` из `uropay-uniswap`: использовались только
+    в тестах;
+  - dev-зависимость `tempfile` у `uropay-voice`.
+- Повторы: разбор текста на слова в `intent.rs` повторялся пять раз, теперь это одна
+  функция `words()`.
+- Структура:
+  - `apps/uropay/src/voice.rs` (1629 строк) → `voice/mod.rs` (listener, запись, команды),
+    `reading.rs` (текст с Mac), `checks.rs` (проверки), `ask.rs` (Gemini);
+  - `menubar/window.rs` (1812 строк) → `window/mod.rs` (каркас, задачи, помощники) и файлы
+    вкладок `general`, `keys`, `voice_tab`, `contacts`, `limits`;
+  - тест «окно не читает ключ и не подписывает» теперь читает все файлы окна.
+- Документация к коду: шапка модуля `voice` описывает текущую схему; шесть битых
+  intra-doc ссылок исправлены, `cargo doc --workspace` без предупреждений.
+- Оставлено: `spikes/keychain-api` (на неё ссылается ADR 0006, в сборку не входит),
+  `scripts/measure_voice.sh` (используется в `docs/DEMO.md`).
+- Проверки: fmt ok; clippy `-D warnings` ok (workspace и `voice-listener --features wake`);
+  `cargo test --workspace` — 434 passed, 0 failed (минус 8 тестов удалённого кода).
+- Запуск: приложение стартует; `uropay portfolio` и `intent --local-only` работают; окно
+  настроек открывается (снимок окна, удалён).

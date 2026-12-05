@@ -64,3 +64,4 @@
 | `039-listen-longer-always-audio-hide-phrase.md` | Дослушивать команду (2 с тишины), запись в Gemini всегда, без показа произнесённой фразы |
 | `040-gemini-decides-with-recording.md` | Все команды понимает Gemini по записи: расхождение Apple/Vosk больше не отказ, остаётся проверка токена суммы, карточка и Touch ID |
 | `041-gemini-transcribe-then-intent.md` | Два запроса: `gemini-3.5-transcribe` записывает речь, основная модель по этому тексту даёт JSON для транзакции |
+| `043-pre-mvp-refactor.md` | Рефакторинг перед MVP: удалить мёртвый код, разнести `voice` и окно настроек по модулям, `cargo doc` без предупреждений |
