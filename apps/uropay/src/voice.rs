@@ -564,6 +564,7 @@ pub async fn run(config: &Config, args: &VoiceArgs) -> Result<()> {
         response: None,
         model: args.model.clone(),
         contacts: args.contacts.clone(),
+        understand_only: false,
     };
     intent::run_intent(config, &intent_args, intent).await
 }

@@ -1,0 +1,38 @@
+# Фраза	Ожидаемый разбор (варианты через " | ")
+# Получатель «Vitalik» — контакт из адресной книги (Vitalik → vitalik.eth).
+Переведи Виталику десять долларов	transfer 10 USDC -> Vitalik
+Отправь Виталику один доллар	transfer 1 USDC -> Vitalik
+Скинь Виталику пять баксов	transfer 5 USDC -> Vitalik
+Переведи Виталику двадцать пять долларов	transfer 25 USDC -> Vitalik
+Отправь полтора доллара Виталику	transfer 1.5 USDC -> Vitalik
+Переведи Виталику три с половиной доллара	transfer 3.5 USDC -> Vitalik
+Переведи Виталику ноль целых одну сотую эфира	transfer 0.01 ETH -> Vitalik
+Отправь Виталику пол доллара	transfer 0.5 USDC -> Vitalik
+Переведи два доллара на виталик точка eth	transfer 2 USDC -> vitalik.eth | transfer 2 USDC -> Vitalik
+Переведи один доллар на эфир	swap 1 USDC -> ETH
+Обменяй десять долларов на эфир	swap 10 USDC -> ETH
+Конвертируй пять USDC в эфир	swap 5 USDC -> ETH
+Купи эфир на пять долларов	swap 5 USDC -> ETH
+Поменяй ноль целых одну тысячную эфира на доллары	swap 0.001 ETH -> USDC
+Продай ноль целых одну сотую эфира	swap 0.01 ETH -> USDC
+Покажи баланс	balance
+Сколько у меня денег	balance
+Переведи пятьдесят долларов	incomplete recipient
+Переведи Виталику	incomplete amount
+Какая сегодня погода	unsupported
+Отправь Виталику доллар	transfer 1 USDC -> Vitalik
+Кинь Виталику десятку	transfer 10 USDC -> Vitalik
+Переведи Виталику два эфира	transfer 2 ETH -> Vitalik
+Отправь Виталику ноль ноль пять эфира	transfer 0.05 ETH -> Vitalik
+Поменяй доллар на эфир	swap 1 USDC -> ETH
+Купи эфира на десять долларов	swap 10 USDC -> ETH
+Продай пять долларов за эфир	swap 5 USDC -> ETH
+Купи долларов на ноль целых одну сотую эфира	swap 0.01 ETH -> USDC
+Обменяй эфир на доллары	incomplete amount
+Переведи десять долларов вот этому человеку	incomplete recipient
+Покажи мой портфель	balance
+Сколько у меня эфира	balance
+Переведи Виталику десять долларов и Маше пять	unsupported
+Свапни один доллар на эфир	swap 1 USDC -> ETH
+Купи ноль целых одну сотую эфира	incomplete amount
+Свапни десять баксов в эфир	swap 10 USDC -> ETH

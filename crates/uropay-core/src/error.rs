@@ -456,6 +456,13 @@ pub enum Error {
         missing: &'static str,
     },
 
+    /// A voice command named a raw address. Forty hex digits are not dictated reliably, and
+    /// a model can invent a well-formed one, so a spoken address is never trusted.
+    #[error(
+        "an address is not accepted by voice; add a contact or say an ENS name, or use `uropay send --to`"
+    )]
+    SpokenAddressRejected,
+
     /// No contact with that name exists locally.
     #[error("no contact with that name in the local address book")]
     ContactNotFound,
@@ -784,6 +791,9 @@ impl Error {
                 }
                 _ => "не сказана сумма. Например: «переведи Виталику 10 долларов»".to_owned(),
             },
+            Self::SpokenAddressRejected => "адрес голосом не принимается: добавьте контакт \
+                или скажите ENS-имя, либо используйте `uropay send --to`"
+                .to_owned(),
             Self::ContactNotFound => "контакт с таким именем не найден".to_owned(),
             Self::ContactAmbiguous { count } => {
                 format!("имя совпадает с {count} контактами; выберите один")
@@ -904,6 +914,7 @@ impl Error {
             | Self::IntentInvalid { .. }
             | Self::VoiceCancelled
             | Self::ContactNotFound
+            | Self::SpokenAddressRejected
             | Self::ContactAmbiguous { .. }
             | Self::AudioTooLarge { .. }
             | Self::EnsNotFound
@@ -1048,6 +1059,7 @@ mod tests {
             Error::RpcUnavailable,
             Error::VoiceNoSpeech,
             Error::ContactNotFound,
+            Error::SpokenAddressRejected,
             Error::PlanReplayed,
         ];
         for error in cases {

@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 use uropay_core::redact::ExternalText;
 use uropay_core::{Error, Result};
 
-use crate::intent::Intent;
+use crate::intent::{Intent, RecipientRef};
 
 /// Largest accepted audio command, in bytes.
 pub const MAX_AUDIO_BYTES: usize = 8 * 1024 * 1024;
@@ -46,27 +46,42 @@ const TIMEOUT_SECS: u64 = 30;
 /// Longest model answer accepted before the strict parser sees it.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
-const PROMPT: &str = "You turn one spoken command into one JSON object. \
-The speaker may use Russian or English. Transcribe only that single command. \
-If the speaker says a recipient name, echo the name exactly; never invent, resolve or \
-complete an address, and never output anything but JSON. \
-Actions are exactly: transfer, swap, balance. Output only the fields of the chosen action, \
-never a field of another action. For transfer output action, recipient, token, amount. \
-For balance output only action. \
-For swap output action, token_in, token_out, amount_in and optionally slippage_bps. \
-Tokens are ETH or USDC. Dollars, bucks, \"$\", \"доллар\", \"бакс\" and \"USDC\" \
-(also heard as \"юсдс\", \"ю эс ди си\") mean USDC; \"эфир\", \"эфириум\", \"ether\" mean ETH. \
-Russian verbs: \"переведи\", \"отправь\", \"скинь\", \"пошли\", \"заплати\" mean transfer; \
-\"обменяй\", \"поменяй\", \"купи … за …\", \"продай\" mean swap; \"баланс\", \"сколько у меня\" mean \
-balance. Amounts are decimal strings like \"10\" or \"0.05\": convert number words \
-(\"десять\" = \"10\", \"полтора\" = \"1.5\", \"пять сотых\" = \"0.05\", \"ноль целых одна десятая\" = \
-\"0.1\"). Put a spoken person name in the nominative case (\"Виталику\" -> \"Виталик\"); \
-keep ENS names and addresses exactly as spoken. \
-If the speaker clearly asks for a transfer or a swap but does not say the recipient or the \
-amount, output {\"action\":\"incomplete\",\"missing\":\"recipient\"} or \
-{\"action\":\"incomplete\",\"missing\":\"amount\"}; never guess them. \
-If the command is unclear, unsupported or mentions anything else, output \
-{\"action\":\"unsupported\"}.";
+/// The instruction for understanding one command. Written as a decision procedure with
+/// examples for every case the recognition check (`scripts/eval_intent.sh`) found ambiguous:
+/// "на" before a token versus before a recipient, the token named after an amount, buy/sell
+/// direction, a bare token name that is not an amount, two operations in one phrase.
+const PROMPT: &str = r#"You turn ONE spoken command to a crypto wallet into ONE JSON object. The speaker usually speaks Russian, sometimes English. Output only the JSON object, nothing else. Never invent, resolve or complete an address.
+
+STEP 1. Choose the action.
+- "transfer": send tokens to a RECIPIENT. A recipient is a person's name in any grammatical case ("Виталику", "Маше", "Ване"), a name from the contact list, an ENS name ("vitalik.eth", spoken as "виталик точка eth"), or a hexadecimal wallet address. Verbs: переведи, отправь, скинь, кинь, пошли, заплати, send, pay.
+- "swap": exchange one token for the other inside the user's own wallet. Verbs: обменяй, поменяй, свапни, свапнуть, сделай свап, конвертируй, купи, продай, swap, exchange, convert, buy, sell. Also "переведи <amount> <token> в/на <other token>" when the word after "в"/"на" is a TOKEN (эфир, доллары, USDC, ETH) and not a recipient.
+- "balance": баланс, сколько у меня (денег / эфира / долларов), портфель, покажи что у меня, balance, portfolio.
+- "incomplete": the speaker wants a transfer or a swap but did not say the amount, or wants a transfer but did not say the recipient. A recipient that was not spoken is missing even when the contact list has a single name: never fill it from the list. Output {"action":"incomplete","missing":"amount"} or {"action":"incomplete","missing":"recipient"}. NEVER guess a missing amount or recipient and never use 1 as a default.
+- "unsupported": anything else. Questions not about this wallet (weather, time, news, prices, "какая сегодня погода") are unsupported, never balance. Two operations in one phrase ("переведи Виталику 10 долларов и Маше 5") are unsupported. Output {"action":"unsupported"}.
+
+STEP 2. Fill the fields of that action only, never a field of another action.
+- transfer: action, recipient, token, amount. The token is the one being SENT: "два эфира" -> ETH, "десять долларов" -> USDC. An ENS name or an address after "на" is a recipient, so the command stays a transfer: "переведи 2 доллара на виталик точка eth" -> transfer to "vitalik.eth".
+- swap: action, token_in (given away), token_out (received), amount_in (amount of token_in); slippage_bps only if the speaker says a slippage.
+  - "свапни 1 доллар на эфир" -> token_in USDC, token_out ETH, amount_in "1".
+  - "обменяй 10 долларов на эфир" -> token_in USDC, token_out ETH, amount_in "10".
+  - "продай 0.01 эфира" -> token_in ETH, token_out USDC, amount_in "0.01" (продай X: X is given away).
+  - "купи эфир на 5 долларов" -> token_in USDC, token_out ETH, amount_in "5" (купи X на Y: Y is given away).
+  - "купи долларов на 0.01 эфира" -> token_in ETH, token_out USDC, amount_in "0.01".
+  - "продай 5 долларов за эфир" -> token_in USDC, token_out ETH, amount_in "5".
+  - "переведи 1 доллар в эфир" -> token_in USDC, token_out ETH, amount_in "1".
+  - "поменяй доллар на эфир" -> token_in USDC, token_out ETH, amount_in "1" ("доллар", singular, is one dollar).
+  - "купи 0.01 эфира" (only the token received has a number, nothing is said about what to pay) -> {"action":"incomplete","missing":"amount"}.
+  - "обменяй эфир на доллары" -> no amount was said ("эфир" is only the token name): {"action":"incomplete","missing":"amount"}.
+- for a balance request the object has the action field only.
+
+TOKENS. Dollars, bucks, "$", "доллар", "бакс", "USDC" (also heard as "юсдс", "ю эс ди си") mean USDC. "эфир", "эфириум", "ether", "ETH" mean ETH. Only ETH and USDC exist.
+
+AMOUNTS. A decimal string with a dot, digits only: "10", "1.5", "0.05".
+- Number words to digits: "десять" = "10", "двадцать пять" = "25", "полтора" = "1.5", "пол доллара" = "0.5", "три с половиной" = "3.5", "ноль целых одна сотая" = "0.01", "ноль целых одна тысячная" = "0.001", "ноль ноль пять" = "0.05", "пять сотых" = "0.05".
+- A singular unit with no number is one: "доллар" = "1", "отправь Виталику доллар" -> "1". Counting nouns: "пятёрка" = "5", "десятка"/"десятку" = "10", "сотка"/"сотню" = "100", "полтинник" = "50".
+- "эфир", "эфира", "доллары", "долларов" without a number are NOT amounts, only token names. Only the singular "доллар" / "бакс" alone means one.
+
+RECIPIENT. If the person matches a name in the contact list (any case, diminutive, first name only, transliterated), output that name exactly as listed. Otherwise output the spoken name in the nominative case ("Виталику" -> "Виталик"). ENS names and addresses exactly as spoken, lowercase ENS ("виталик точка eth" -> "vitalik.eth")."#;
 
 /// Added to [`PROMPT`] when contact names are sent along (ADR 0018).
 const CONTACTS_PROMPT: &str = " The user's contact names follow as a JSON array. If the \
@@ -89,7 +104,8 @@ was said, output {\"transcript\": \"\"}.";
 const TRANSCRIBE_CONTEXT: &str = " Context: the speaker gives a short command to a crypto \
 wallet, usually in Russian, such as \"переведи Виталику 10 долларов\", \"отправь Маше 0.05 \
 эфира\", \"обменяй 10 USDC на эфир\" or \"покажи баланс\". Expect the words переведи, отправь, \
-скинь, обменяй, поменяй, баланс, доллар, эфир, USDC, ETH and numbers; write numbers as digits.";
+скинь, обменяй, поменяй, свапни (from \"swap\", not \"купи\"), свап, конвертируй, купи, продай, \
+баланс, доллар, бакс, эфир, USDC, ETH and numbers; write numbers as digits.";
 
 /// Added to the transcription prompt when contact names are sent along (ADR 0018).
 const TRANSCRIBE_CONTACTS: &str = " The user's contact names follow as a JSON array; when the \
@@ -281,7 +297,7 @@ impl Client {
         let text = self
             .ask(audio, mime_type, &prompt, list.as_deref(), &schema())
             .await?;
-        let intent = Intent::from_model_json(&text);
+        let intent = Intent::from_model_json(&text).and_then(reject_spoken_address);
         let json = if intent.is_ok() {
             serde_json::from_str::<Value>(&text)
                 .and_then(|value| serde_json::to_string_pretty(&value))
@@ -542,6 +558,18 @@ const fn is_overload(status: u16) -> bool {
 fn mentions_thinking(detail: &str) -> bool {
     let detail = detail.to_ascii_lowercase();
     detail.contains("thinking")
+}
+
+/// A raw address that came from audio is refused: nobody dictates forty hex digits
+/// reliably, and a model can invent a well-formed, checksummed one. Contacts and ENS names
+/// are resolved locally; a typed address goes through `uropay send --to`.
+fn reject_spoken_address(intent: Intent) -> Result<Intent> {
+    match &intent {
+        Intent::Transfer(transfer) if matches!(transfer.recipient, RecipientRef::Address(_)) => {
+            Err(Error::SpokenAddressRejected)
+        }
+        _ => Ok(intent),
+    }
 }
 
 /// The model's answer and what the strict parser made of it.
@@ -833,11 +861,38 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::{base64_encode, is_supported_audio, Client, DEFAULT_MODEL, MAX_AUDIO_BYTES};
+    use super::{
+        base64_encode, is_supported_audio, reject_spoken_address, Client, DEFAULT_MODEL,
+        MAX_AUDIO_BYTES,
+    };
+    use crate::intent::Intent;
+    use uropay_core::Error;
     use zeroize::Zeroizing;
 
     fn client() -> Client {
         Client::new(Zeroizing::new(b"test-key".to_vec()), DEFAULT_MODEL).expect("client")
+    }
+
+    #[test]
+    fn a_spoken_address_is_refused_but_names_and_swaps_pass() {
+        let address = Intent::from_model_json(
+            r#"{"action":"transfer","recipient":"0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045","token":"USDC","amount":"10"}"#,
+        )
+        .expect("a valid answer");
+        assert!(matches!(
+            reject_spoken_address(address),
+            Err(Error::SpokenAddressRejected)
+        ));
+
+        for raw in [
+            r#"{"action":"transfer","recipient":"Vitalik","token":"USDC","amount":"10"}"#,
+            r#"{"action":"transfer","recipient":"vitalik.eth","token":"ETH","amount":"0.01"}"#,
+            r#"{"action":"swap","token_in":"USDC","token_out":"ETH","amount_in":"1"}"#,
+            r#"{"action":"balance"}"#,
+        ] {
+            let intent = Intent::from_model_json(raw).expect("a valid answer");
+            assert_eq!(reject_spoken_address(intent.clone()).expect(raw), intent);
+        }
     }
 
     #[test]
@@ -1137,9 +1192,21 @@ mod tests {
 
     #[test]
     fn the_intent_prompt_maps_dollars_to_usdc_and_number_words_to_digits() {
-        assert!(super::PROMPT.contains("mean USDC"));
-        assert!(super::PROMPT.contains("mean ETH"));
-        assert!(super::PROMPT.contains("\"полтора\" = \"1.5\""));
+        let prompt = super::PROMPT;
+        assert!(prompt.contains("mean USDC"));
+        assert!(prompt.contains("mean ETH"));
+        assert!(prompt.contains("\"полтора\" = \"1.5\""));
+        // The cases the recognition check found ambiguous each have a rule and an example.
+        assert!(prompt.contains("NEVER guess a missing amount"));
+        assert!(
+            prompt.contains("an ENS name or an address after \"на\" is a recipient")
+                || prompt.contains("An ENS name or an address after \"на\" is a recipient")
+        );
+        assert!(prompt.contains("продай X: X is given away"));
+        assert!(prompt.contains("свапни"));
+        assert!(prompt.contains("The token is the one being SENT"));
+        assert!(prompt.contains("Two operations in one phrase"));
+        assert!(prompt.contains("even when the contact list has a single name"));
     }
 
     #[test]

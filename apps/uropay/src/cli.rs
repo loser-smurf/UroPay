@@ -130,6 +130,10 @@ pub struct IntentArgs {
     /// Address book to use instead of the default next to the config.
     #[arg(long)]
     pub contacts: Option<String>,
+    /// Print only how the command was understood (one line) and stop: no RPC, no plan.
+    /// Used by `scripts/eval_intent.sh` to measure recognition.
+    #[arg(long)]
+    pub understand_only: bool,
 }
 
 /// Arguments of `uropay contacts`.

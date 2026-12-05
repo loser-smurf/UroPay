@@ -226,6 +226,31 @@ async fn usd_value(network: &ChainClient, token: Token, amount: TokenAmount) -> 
     }
 }
 
+/// One stable line for an intent, for the recognition check: `transfer 10 USDC -> Vitalik`,
+/// `swap 1 USDC -> ETH`, `balance`.
+pub(crate) fn canonical(intent: &Intent) -> String {
+    match intent {
+        Intent::Balance => "balance".to_owned(),
+        Intent::Transfer(transfer) => {
+            let to = match &transfer.recipient {
+                RecipientRef::Contact(name) | RecipientRef::Ens(name) => name.clone(),
+                RecipientRef::Address(address) => address.to_string(),
+            };
+            format!(
+                "transfer {} {} -> {to}",
+                transfer.amount.to_decimal_string(),
+                transfer.token.symbol()
+            )
+        }
+        Intent::Swap(swap) => format!(
+            "swap {} {} -> {}",
+            swap.amount_in.to_decimal_string(),
+            swap.token_in.symbol(),
+            swap.token_out.symbol()
+        ),
+    }
+}
+
 /// Runs `uropay intent`.
 ///
 /// # Errors
@@ -233,6 +258,17 @@ async fn usd_value(network: &ChainClient, token: Token, amount: TokenAmount) -> 
 /// Any validation, resolution, RPC or Gemini error. Nothing here can sign or send, so every
 /// error leaves the wallet untouched.
 pub async fn run(config: &Config, args: &IntentArgs) -> Result<()> {
+    if args.understand_only {
+        let line = match understand(config, args, &config::default_data_dir()?).await {
+            Ok(intent) => canonical(&intent),
+            Err(Error::CommandIncomplete { missing }) => format!("incomplete {missing}"),
+            Err(Error::CommandNotUnderstood) => "unsupported".to_owned(),
+            Err(Error::SpokenAddressRejected) => "refused address".to_owned(),
+            Err(error) => return Err(error),
+        };
+        println!("{line}");
+        return Ok(());
+    }
     let intent = understand(config, args, &config::default_data_dir()?).await?;
     run_intent(config, args, intent).await
 }
