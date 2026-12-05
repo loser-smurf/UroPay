@@ -247,7 +247,11 @@ fn print_settings(config: &Config) {
 
     // `exists` does not read the key and raises no prompt.
     let keychain = MacKeychain::new();
-    let wallet = keychain.exists(Item::WALLET).unwrap_or(false);
+    // The wallet item is behind Touch ID and is not looked up here: its presence is the
+    // imported address in the state file.
+    let wallet = StateFile::default_path()
+        .and_then(|state| state.address())
+        .is_ok();
     let gemini = keychain.exists(Item::GEMINI_KEY).unwrap_or(false);
     if ru {
         println!(

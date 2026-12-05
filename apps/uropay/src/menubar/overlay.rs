@@ -35,13 +35,15 @@ use crate::flow::{self, Outcome};
 use crate::{intent, portfolio, voice};
 
 /// The capsule while listening and thinking.
-const PILL_SIZE: [f32; 2] = [340.0, 76.0];
+const PILL_SIZE: [f32; 2] = [292.0, 66.0];
 /// The card with an operation to confirm (the trusted card lines need room).
-const CARD_SIZE: [f32; 2] = [468.0, 540.0];
+const CARD_SIZE: [f32; 2] = [420.0, 460.0];
 /// Messages: needs setup, failed, balance, cancelled.
-const INFO_SIZE: [f32; 2] = [468.0, 356.0];
+const INFO_SIZE: [f32; 2] = [392.0, 300.0];
+/// After Touch ID: a small capsule while the transaction is signed, sent and confirmed.
+const SUBMIT_SIZE: [f32; 2] = [236.0, 56.0];
 /// The result.
-const DONE_SIZE: [f32; 2] = [380.0, 320.0];
+const DONE_SIZE: [f32; 2] = [340.0, 276.0];
 /// Distance from the top of the screen: below the menu bar, above the Touch ID dialog.
 const TOP_OFFSET: f32 = 80.0;
 
@@ -112,6 +114,8 @@ enum Msg {
     Summary(Summary),
     Card(Vec<String>),
     Sending,
+    /// Touch ID passed: the transaction is being signed, sent and awaited.
+    Submitting,
     Done(Done),
 }
 
@@ -157,6 +161,11 @@ impl flow::Confirm for PanelConfirm {
             Err(Error::AuthCancelled)
         }
     }
+
+    fn authorized(&self) {
+        let _ = self.to_panel.send(Msg::Submitting);
+        self.repaint.request_repaint();
+    }
 }
 
 enum Stage {
@@ -164,11 +173,16 @@ enum Stage {
     Working,
     Ready,
     Sending,
+    /// Touch ID passed; the transaction is on its way. Shown as a small capsule.
+    Submitting,
     Missed,
     NeedsSetup(&'static str, String),
     Failed(String),
     Balance(Vec<String>),
-    Done { hash: String, block: Option<u64> },
+    Done {
+        hash: String,
+        block: Option<u64>,
+    },
     Cancelled,
 }
 
@@ -254,6 +268,7 @@ impl Overlay {
                     self.go(Stage::Ready);
                 }
                 Msg::Sending => self.go(Stage::Sending),
+                Msg::Submitting => self.go(Stage::Submitting),
                 Msg::Done(done) => {
                     // A local cancel already shows «Отменено»; the worker's echo changes nothing.
                     if matches!(self.stage, Stage::Cancelled) {
@@ -290,7 +305,7 @@ impl Overlay {
 
     /// Closing is a cancel, except while a confirmed operation is being signed and sent.
     fn close(&mut self, ctx: &egui::Context) {
-        if matches!(self.stage, Stage::Sending) {
+        if matches!(self.stage, Stage::Sending | Stage::Submitting) {
             return;
         }
         if matches!(self.stage, Stage::Listening) {
@@ -303,7 +318,7 @@ impl Overlay {
     fn is_pill(&self) -> bool {
         matches!(
             self.stage,
-            Stage::Listening | Stage::Working | Stage::Missed
+            Stage::Listening | Stage::Working | Stage::Missed | Stage::Submitting
         )
     }
 
@@ -311,6 +326,7 @@ impl Overlay {
         match self.stage {
             Stage::Listening | Stage::Working | Stage::Missed => PILL_SIZE,
             Stage::Ready | Stage::Sending => CARD_SIZE,
+            Stage::Submitting => SUBMIT_SIZE,
             Stage::Done { .. } => DONE_SIZE,
             Stage::NeedsSetup(..) | Stage::Failed(_) | Stage::Balance(_) | Stage::Cancelled => {
                 INFO_SIZE
@@ -337,7 +353,7 @@ impl Overlay {
         }
         let animating = matches!(
             self.stage,
-            Stage::Listening | Stage::Working | Stage::Sending
+            Stage::Listening | Stage::Working | Stage::Sending | Stage::Submitting
         ) || (matches!(self.stage, Stage::Done { .. })
             && elapsed < Duration::from_millis(400));
         ctx.request_repaint_after(Duration::from_millis(if animating { 33 } else { 250 }));
@@ -369,22 +385,31 @@ impl Overlay {
         let (text, color) = match self.stage {
             Stage::Missed => (l.ov_missed, p.secondary),
             Stage::Working => (pill_text(l, self.progress.as_deref()), p.text),
+            Stage::Submitting => (l.ov_submitting, p.text),
             _ => (l.ov_listening, p.text),
         };
-        let galley = painter.layout_no_wrap(text.to_owned(), theme::semibold(16.0), color);
-        let icon_w = 22.0;
-        let gap = 10.0;
-        let content_right = rect.right() - 26.0;
+        // While the transaction is on its way there is nothing to close: no ×, text centered.
+        let closable = !matches!(self.stage, Stage::Submitting);
+        let size = if closable { 14.0 } else { 13.0 };
+        let galley = painter.layout_no_wrap(text.to_owned(), theme::semibold(size), color);
+        let icon_w = 18.0;
+        let gap = 9.0;
+        let content_right = if closable {
+            rect.right() - 24.0
+        } else {
+            rect.right()
+        };
         let total = icon_w + gap + galley.size().x;
         let left = (rect.left() + content_right) / 2.0 - total / 2.0;
         let icon = Rect::from_center_size(
             egui::pos2(left + icon_w / 2.0, rect.center().y),
-            egui::vec2(icon_w, 18.0),
+            egui::vec2(icon_w, 15.0),
         );
         let t = self.opened.elapsed().as_secs_f32();
         match self.stage {
-            Stage::Missed => theme::alert_badge(&painter, icon.center(), 9.0, p.orange),
-            Stage::Working => theme::activity(&painter, icon.center(), 9.0, t, p.secondary),
+            Stage::Missed => theme::alert_badge(&painter, icon.center(), 8.0, p.orange),
+            Stage::Working => theme::activity(&painter, icon.center(), 8.0, t, p.secondary),
+            Stage::Submitting => theme::activity(&painter, icon.center(), 8.0, t, p.blue),
             _ => theme::voice_bars(&painter, icon, t, p.blue),
         }
         painter.galley(
@@ -392,6 +417,9 @@ impl Overlay {
             galley,
             color,
         );
+        if !closable {
+            return;
+        }
         let close = Rect::from_center_size(
             egui::pos2(rect.right() - 6.0, rect.center().y),
             egui::vec2(22.0, 22.0),
@@ -412,7 +440,7 @@ impl Overlay {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("UroPay · Sepolia")
-                    .font(theme::semibold(12.0))
+                    .font(theme::semibold(11.0))
                     .color(p.tertiary),
             );
             // No close while the operation is being signed and sent.
@@ -436,15 +464,15 @@ impl Overlay {
         let l = self.labels;
         let ctx = ui.ctx().clone();
         match &self.stage {
-            Stage::Listening | Stage::Working | Stage::Missed => {}
+            Stage::Listening | Stage::Working | Stage::Missed | Stage::Submitting => {}
             Stage::NeedsSetup(title, detail) => {
                 let (title, detail) = (*title, detail.clone());
-                ui.add_space(14.0);
-                badge(ui, 24.0, |pt, c| theme::alert_badge(pt, c, 24.0, p.orange));
                 ui.add_space(8.0);
-                theme::centered(ui, title, theme::semibold(18.0), p.text);
+                badge(ui, 18.0, |pt, c| theme::alert_badge(pt, c, 18.0, p.orange));
+                ui.add_space(6.0);
+                theme::centered(ui, title, theme::semibold(16.0), p.text);
                 ui.add_space(2.0);
-                theme::centered(ui, detail, theme::regular(13.5), p.secondary);
+                theme::centered(ui, detail, theme::regular(12.5), p.secondary);
                 let (close, open) = theme::button_pair(ui, p, l.ov_close, l.ov_open_settings);
                 if open {
                     open_settings();
@@ -455,13 +483,13 @@ impl Overlay {
             }
             Stage::Failed(detail) => {
                 let detail = detail.clone();
-                ui.add_space(10.0);
-                badge(ui, 24.0, |pt, c| theme::alert_badge(pt, c, 24.0, p.red));
-                ui.add_space(8.0);
-                theme::centered(ui, l.ov_failed, theme::semibold(18.0), p.text);
+                ui.add_space(6.0);
+                badge(ui, 18.0, |pt, c| theme::alert_badge(pt, c, 18.0, p.red));
+                ui.add_space(6.0);
+                theme::centered(ui, l.ov_failed, theme::semibold(16.0), p.text);
                 ui.add_space(2.0);
-                theme::centered(ui, detail, theme::regular(13.5), p.secondary);
-                ui.add_space(8.0);
+                theme::centered(ui, detail, theme::regular(12.5), p.secondary);
+                ui.add_space(6.0);
                 self.heard(ui, p);
                 if theme::bottom_button(ui, p, l.ov_close) {
                     self.close(&ctx);
@@ -469,9 +497,9 @@ impl Overlay {
             }
             Stage::Balance(lines) => {
                 let lines = lines.clone();
+                ui.add_space(4.0);
+                theme::centered(ui, l.ov_balance, theme::semibold(17.0), p.text);
                 ui.add_space(6.0);
-                theme::centered(ui, l.ov_balance, theme::semibold(20.0), p.text);
-                ui.add_space(8.0);
                 egui::Frame::new()
                     .fill(p.chip)
                     .corner_radius(CornerRadius::same(10))
@@ -479,12 +507,12 @@ impl Overlay {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         egui::ScrollArea::vertical()
-                            .max_height(170.0)
+                            .max_height(150.0)
                             .show(ui, |ui| {
                                 for line in &lines {
                                     ui.label(
                                         RichText::new(line)
-                                            .font(theme::regular(13.0))
+                                            .font(theme::regular(12.5))
                                             .color(p.text),
                                     );
                                 }
@@ -496,7 +524,7 @@ impl Overlay {
             }
             Stage::Ready => {
                 self.summary_ui(ui, p);
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 self.heard(ui, p);
                 ui.add_space(4.0);
                 self.card_lines(ui, p);
@@ -510,16 +538,16 @@ impl Overlay {
             }
             Stage::Sending => {
                 self.summary_ui(ui, p);
-                ui.add_space(22.0);
-                badge(ui, 22.0, |pt, c| theme::touch_id_badge(pt, c, 22.0, p.red));
-                ui.add_space(8.0);
-                theme::centered(ui, l.ov_touch, theme::semibold(15.0), p.text);
-                theme::centered(ui, l.ov_touch_id, theme::regular(12.5), p.secondary);
+                ui.add_space(20.0);
+                badge(ui, 20.0, |pt, c| theme::touch_id_badge(pt, c, 20.0, p.red));
+                ui.add_space(6.0);
+                theme::centered(ui, l.ov_touch, theme::semibold(14.5), p.text);
+                theme::centered(ui, l.ov_touch_id, theme::regular(12.0), p.secondary);
                 ui.add_space(10.0);
                 let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
                 let t = self.opened.elapsed().as_secs_f32();
-                theme::activity(ui.painter(), rect.center(), 9.0, t, p.blue);
+                theme::activity(ui.painter(), rect.center(), 8.0, t, p.blue);
             }
             Stage::Done { hash, block } => {
                 let (hash, block) = (hash.clone(), *block);
@@ -527,13 +555,13 @@ impl Overlay {
                 if let Some(block) = block {
                     // The check «pops»: grows with a small overshoot during the first 0.35 s.
                     let k = pop(self.since.elapsed().as_secs_f32() / 0.35);
-                    badge(ui, 24.0, |pt, c| {
-                        theme::check_badge(pt, c, 24.0 * k, p.green)
+                    badge(ui, 20.0, |pt, c| {
+                        theme::check_badge(pt, c, 20.0 * k, p.green)
                     });
-                    ui.add_space(6.0);
-                    theme::centered(ui, l.ov_done, theme::semibold(22.0), p.text);
+                    ui.add_space(4.0);
+                    theme::centered(ui, l.ov_done, theme::semibold(18.0), p.text);
                     if let Some(summary) = &self.summary {
-                        theme::centered(ui, done_line(summary), theme::regular(14.0), p.secondary);
+                        theme::centered(ui, done_line(summary), theme::regular(13.0), p.secondary);
                     }
                     ui.add_space(6.0);
                     theme::centered(
@@ -543,10 +571,10 @@ impl Overlay {
                         p.tertiary,
                     );
                 } else {
-                    badge(ui, 24.0, |pt, c| theme::alert_badge(pt, c, 24.0, p.orange));
-                    ui.add_space(6.0);
-                    theme::centered(ui, l.ov_sent, theme::semibold(22.0), p.text);
-                    theme::centered(ui, l.ov_pending, theme::regular(12.5), p.secondary);
+                    badge(ui, 20.0, |pt, c| theme::alert_badge(pt, c, 20.0, p.orange));
+                    ui.add_space(4.0);
+                    theme::centered(ui, l.ov_sent, theme::semibold(18.0), p.text);
+                    theme::centered(ui, l.ov_pending, theme::regular(12.0), p.secondary);
                 }
                 ui.add_space(4.0);
                 theme::centered(ui, short(&hash), egui::FontId::monospace(11.0), p.tertiary);
@@ -573,12 +601,12 @@ impl Overlay {
                 }
             }
             Stage::Cancelled => {
-                ui.add_space(64.0);
-                badge(ui, 24.0, |pt, c| {
-                    theme::alert_badge(pt, c, 24.0, p.tertiary)
+                ui.add_space(48.0);
+                badge(ui, 18.0, |pt, c| {
+                    theme::alert_badge(pt, c, 18.0, p.tertiary)
                 });
-                ui.add_space(8.0);
-                theme::centered(ui, l.ov_cancelled_short, theme::semibold(20.0), p.secondary);
+                ui.add_space(6.0);
+                theme::centered(ui, l.ov_cancelled_short, theme::semibold(17.0), p.secondary);
                 theme::centered(ui, l.ov_cancelled, theme::regular(12.5), p.tertiary);
             }
         }
@@ -587,20 +615,20 @@ impl Overlay {
     /// Big amount, recipient and its chip.
     fn summary_ui(&self, ui: &mut egui::Ui, p: &Palette) {
         let Some(summary) = &self.summary else {
-            theme::centered(ui, self.labels.ov_card_title, theme::semibold(18.0), p.text);
+            theme::centered(ui, self.labels.ov_card_title, theme::semibold(16.0), p.text);
             return;
         };
-        ui.add_space(2.0);
-        theme::centered(ui, summary.kind, theme::regular(13.0), p.secondary);
-        theme::centered(ui, summary.amount.as_str(), theme::semibold(36.0), p.text);
-        theme::centered(ui, summary.name.as_str(), theme::regular(18.0), p.text);
+        theme::centered(ui, summary.kind, theme::regular(12.0), p.secondary);
+        theme::centered(ui, summary.amount.as_str(), theme::semibold(28.0), p.text);
+        theme::centered(ui, summary.name.as_str(), theme::regular(15.0), p.text);
         if !summary.chip.is_empty() {
-            ui.add_space(4.0);
-            theme::chip(ui, p, &summary.chip, egui::FontId::monospace(12.0));
+            ui.add_space(2.0);
+            theme::chip(ui, p, &summary.chip, egui::FontId::monospace(11.0));
         }
     }
 
-    /// The card lines `flow` produced: what will actually be signed (limits, fee, network).
+    /// The card lines `flow` produced: what will actually be signed (limits, fee, network),
+    /// as a two-column table. Every value is shown whole: an address is never shortened here.
     fn card_lines(&self, ui: &mut egui::Ui, p: &Palette) {
         egui::Frame::new()
             .fill(p.chip)
@@ -609,15 +637,33 @@ impl Overlay {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical()
-                    .max_height(130.0)
+                    .max_height(176.0)
                     .show(ui, |ui| {
-                        for line in &self.card {
-                            ui.label(
-                                RichText::new(line)
-                                    .font(theme::regular(12.0))
-                                    .color(p.secondary),
-                            );
-                        }
+                        egui::Grid::new("card-lines")
+                            .num_columns(2)
+                            .spacing([10.0, 3.0])
+                            .show(ui, |ui| {
+                                for line in &self.card {
+                                    let (label, value) = card_row(line);
+                                    ui.label(
+                                        RichText::new(label)
+                                            .font(theme::regular(11.5))
+                                            .color(p.tertiary),
+                                    );
+                                    let font = if value.starts_with("0x") {
+                                        egui::FontId::monospace(10.5)
+                                    } else {
+                                        theme::regular(11.5)
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(value).font(font).color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
                     });
             });
     }
@@ -629,7 +675,7 @@ impl Overlay {
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new(format!("«{said}»"))
-                        .font(theme::regular(12.5))
+                        .font(theme::regular(12.0))
                         .color(p.tertiary)
                         .italics(),
                 );
@@ -645,7 +691,7 @@ impl Overlay {
                 l.ov_show_json
             };
             let link = ui.add(
-                egui::Label::new(RichText::new(text).font(theme::regular(12.0)).color(p.blue))
+                egui::Label::new(RichText::new(text).font(theme::regular(11.5)).color(p.blue))
                     .sense(Sense::click()),
             );
             if link
@@ -664,7 +710,7 @@ impl Overlay {
                     ui.set_width(ui.available_width());
                     egui::ScrollArea::vertical()
                         .id_salt("json")
-                        .max_height(70.0)
+                        .max_height(60.0)
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(json)
@@ -687,7 +733,7 @@ impl eframe::App for Overlay {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         if ctx.input(|input| input.viewport().close_requested())
-            && matches!(self.stage, Stage::Sending)
+            && matches!(self.stage, Stage::Sending | Stage::Submitting)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -700,7 +746,7 @@ impl eframe::App for Overlay {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 if self.is_pill() {
-                    let radius = (PILL_SIZE[1] - 2.0 * f32::from(theme::SHADOW_ROOM)) / 2.0;
+                    let radius = (self.size()[1] - 2.0 * f32::from(theme::SHADOW_ROOM)) / 2.0;
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let radius = radius as u8;
                     theme::card(&p, radius, Margin::symmetric(16, 0)).show(ui, |ui| {
@@ -708,7 +754,7 @@ impl eframe::App for Overlay {
                         self.pill(ui, &p);
                     });
                 } else {
-                    theme::card(&p, 20, Margin::symmetric(22, 16)).show(ui, |ui| {
+                    theme::card(&p, 18, Margin::symmetric(18, 14)).show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
                         self.card(ui, &p);
                     });
@@ -738,6 +784,14 @@ fn pop(x: f32) -> f32 {
     let c = 1.7;
     let y = x - 1.0;
     (1.0 + (c + 1.0) * y * y * y + c * y * y).max(0.05)
+}
+
+/// «Label:   value» → («Label», «value»); a line without a colon is all value.
+fn card_row(line: &str) -> (&str, &str) {
+    match line.split_once(':') {
+        Some((label, value)) if label.chars().count() <= 24 => (label.trim(), value.trim()),
+        _ => ("", line.trim()),
+    }
 }
 
 /// «10 USDC → Виталик».
@@ -930,8 +984,27 @@ mod tests {
 
     use uropay_core::{Error, Locale};
 
-    use super::{pop, short, Msg, PanelConfirm};
+    use super::{card_row, pop, short, Msg, PanelConfirm};
     use crate::flow::Confirm;
+
+    #[test]
+    fn card_lines_split_into_label_and_whole_value() {
+        let address = "0x3f5CE5FBFe3E9af3971dD833D26bA9b5C936f0bE";
+        assert_eq!(
+            card_row(&format!("От:        {address}")),
+            ("От", address),
+            "the address is shown whole"
+        );
+        assert_eq!(card_row("Operation: transfer"), ("Operation", "transfer"));
+        assert_eq!(
+            card_row("Fee cap:   0.0001 ETH (gas limit 65000)"),
+            ("Fee cap", "0.0001 ETH (gas limit 65000)")
+        );
+        // No colon, or a colon deep inside a sentence: the whole line is the value.
+        assert_eq!(card_row("plain line"), ("", "plain line"));
+        let long = "A sentence that is far too long to be a label: tail";
+        assert_eq!(card_row(long), ("", long));
+    }
 
     fn confirm_with(decision: Option<bool>) -> (Result<(), Error>, Vec<&'static str>) {
         let (to_panel, from_worker) = mpsc::channel();
@@ -957,6 +1030,23 @@ mod tests {
             })
             .collect();
         (result, seen)
+    }
+
+    #[test]
+    fn after_touch_id_the_panel_is_told_to_shrink_to_the_progress_pill() {
+        let (to_panel, from_worker) = mpsc::channel();
+        let (_decide, decisions) = mpsc::channel::<bool>();
+        let confirm = PanelConfirm {
+            to_panel,
+            decisions: Mutex::new(decisions),
+            repaint: eframe::egui::Context::default(),
+        };
+        confirm.authorized();
+        drop(confirm);
+        assert!(matches!(
+            from_worker.iter().collect::<Vec<_>>().as_slice(),
+            [Msg::Submitting]
+        ));
     }
 
     #[test]

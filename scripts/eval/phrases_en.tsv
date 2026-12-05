@@ -1,0 +1,15 @@
+# English commands for scripts/eval_intent.sh (ADR 0027):
+#   VOICE=Samantha PHRASES=scripts/eval/phrases_en.tsv ./scripts/eval_intent.sh
+# phrase<TAB>expected (several accepted answers separated by " | ")
+Send ten dollars to Vitalik	transfer 10 USDC -> Vitalik
+Send zero point zero one ether to Vitalik	transfer 0.01 ETH -> Vitalik
+Pay Vitalik twenty five dollars	transfer 25 USDC -> Vitalik
+Swap zero point one dollars to ether	swap 0.1 USDC -> ETH
+Swap one dollar for ether	swap 1 USDC -> ETH
+Sell zero point zero one ether	swap 0.01 ETH -> USDC
+Convert five dollars to ether	swap 5 USDC -> ETH
+Show my balance	balance
+How much ether do I have	balance
+What is the weather today	unsupported
+Send ten dollars	incomplete recipient
+Send Vitalik fifty cents	transfer 0.5 USDC -> Vitalik

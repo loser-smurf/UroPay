@@ -185,11 +185,91 @@ pub fn wav_16k_mono(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     out
 }
 
+/// Longest WAV file read, in bytes: a few minutes at 16 kHz, far past one command.
+const MAX_WAV_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads a 16-bit PCM WAV file (any rate, any channel count): mono samples and the rate.
+/// Walks the chunks, so extra chunks (`LIST`, `FLLR`) are skipped. `None` for anything else.
+#[must_use]
+pub fn read_wav_i16(bytes: &[u8]) -> Option<(Vec<i16>, u32)> {
+    if bytes.len() > MAX_WAV_BYTES
+        || bytes.len() < 12
+        || &bytes[..4] != b"RIFF"
+        || &bytes[8..12] != b"WAVE"
+    {
+        return None;
+    }
+    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let mut at = 12;
+    let mut format: Option<(u16, u32)> = None;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let len = usize::try_from(u32_at(at + 4)?).ok()?;
+        let body = at + 8;
+        match id {
+            b"fmt " => {
+                let pcm = u16_at(body)? == 1;
+                let channels = u16_at(body + 2)?;
+                let rate = u32_at(body + 4)?;
+                let bits = u16_at(body + 14)?;
+                if !pcm || bits != 16 || channels == 0 || rate == 0 {
+                    return None;
+                }
+                format = Some((channels, rate));
+            }
+            b"data" => {
+                let (channels, rate) = format?;
+                let data = bytes.get(body..body.checked_add(len)?.min(bytes.len()))?;
+                let frame = usize::from(channels);
+                let samples = data
+                    .chunks_exact(2 * frame)
+                    .map(|chunk| {
+                        let sum: i32 = chunk
+                            .chunks_exact(2)
+                            .map(|b| i32::from(i16::from_le_bytes([b[0], b[1]])))
+                            .sum();
+                        i16::try_from(sum / i32::from(channels)).unwrap_or(0)
+                    })
+                    .collect();
+                return Some((samples, rate));
+            }
+            _ => {}
+        }
+        // Chunks are padded to an even length.
+        at = body.checked_add(len)?.checked_add(len % 2)?;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-    use super::{read_frame, wav_16k_mono, write_frame, Frame, OwnedFrame, KIND_AUDIO, MAGIC};
+    use super::{
+        read_frame, read_wav_i16, wav_16k_mono, write_frame, Frame, OwnedFrame, KIND_AUDIO, MAGIC,
+    };
+
+    #[test]
+    fn a_written_wav_reads_back_and_garbage_does_not() {
+        let samples = [1i16, -1, 256, i16::MIN, i16::MAX];
+        assert_eq!(
+            read_wav_i16(&wav_16k_mono(&samples, 16_000)),
+            Some((samples.to_vec(), 16_000))
+        );
+        // An extra chunk before `data` is skipped.
+        let mut wav = wav_16k_mono(&samples, 22_050);
+        let mut list = b"LIST".to_vec();
+        list.extend_from_slice(&3u32.to_le_bytes());
+        list.extend_from_slice(b"abc\0");
+        wav.splice(36..36, list);
+        assert_eq!(read_wav_i16(&wav), Some((samples.to_vec(), 22_050)));
+
+        assert_eq!(read_wav_i16(b"not a wav"), None);
+        let mut eight_bit = wav_16k_mono(&samples, 16_000);
+        eight_bit[34] = 8;
+        assert_eq!(read_wav_i16(&eight_bit), None);
+    }
     use serde_json::json;
 
     #[test]

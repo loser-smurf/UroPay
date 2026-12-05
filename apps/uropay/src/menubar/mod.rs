@@ -28,7 +28,7 @@ mod text;
 mod theme;
 mod tray;
 mod usd;
-mod wake;
+pub(crate) mod wake;
 mod window;
 
 use std::path::Path;

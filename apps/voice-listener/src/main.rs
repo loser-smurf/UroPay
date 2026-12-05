@@ -9,7 +9,8 @@
 //! - **stdin, control**: one command per line — `start`, `cancel`, `quit`;
 //! - **stdout, data**: `URP1` frames only ([`uropay_voice::frame`]) — JSON events (`armed`,
 //!   `recording`, `speech`, `silence`/`truncated`, `cancelled`, `timeout`, `done`, `error`,
-//!   `devices`) and `i16` audio chunks. No text on stdout, ever;
+//!   `devices`, `transcript`) and `i16` audio chunks. The only text is the `text` of a
+//!   recorded command (below); nothing heard in wake mode ever leaves;
 //! - **stderr, logs**: `RUST_LOG`, default `info`. Audio and transcripts never reach a log.
 //!
 //! The command is bounded: 3 s to start speaking, 1.2 s of silence to stop, 15 s hard cap.
@@ -19,6 +20,12 @@
 //! open and a local Vosk model listens for «Уро». On a match the listener emits one `wake`
 //! event — no audio, no text — and ignores the microphone until `resume`. Nothing heard before
 //! or instead of the wake word leaves this process.
+//!
+//! **Speech to text** (`--speech-model <dir>`, same feature and model, ADR 0026): after a
+//! command is recorded, the same Vosk model recognizes exactly the recorded audio and puts the
+//! text in the `done` event as `text`. Only that text goes on to Gemini; audio never leaves
+//! the Mac. `--transcribe <file.wav>` does the same for a 16-bit PCM WAV file and answers one
+//! `transcript` event (for `uropay intent --audio` and the recognition check).
 
 #![allow(clippy::print_stdout)]
 
@@ -55,6 +62,56 @@ struct Args {
     /// Wake mode: listen for «Уро» with the Vosk model in this folder (feature `wake`).
     #[arg(long, value_name = "DIR")]
     wake_model: Option<std::path::PathBuf>,
+    /// Command mode: recognize the command on this Mac with the Vosk model in this folder;
+    /// the text goes in `done` as `text` (feature `wake`). Give it once per language
+    /// (Russian, English): the most confident text wins.
+    #[arg(long, value_name = "DIR")]
+    speech_model: Vec<std::path::PathBuf>,
+    /// Recognize one 16-bit PCM WAV file with `--speech-model`, answer one `transcript`
+    /// event and exit. The microphone is not opened.
+    #[arg(long, value_name = "FILE")]
+    transcribe: Option<std::path::PathBuf>,
+}
+
+/// The local speech model, when this build has Vosk and the folder loads.
+#[cfg(feature = "wake")]
+type SpeechModel = vosk::Model;
+#[cfg(not(feature = "wake"))]
+struct SpeechModel;
+
+#[cfg(feature = "wake")]
+fn load_speech_model(dir: &std::path::Path) -> Option<SpeechModel> {
+    match wake::load(dir) {
+        Ok(model) => Some(model),
+        Err(error) => {
+            // The app reports a command without text as «not recognized»; audio is not sent.
+            warn!(%error, "no speech to text: the Vosk model did not load");
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "wake"))]
+fn load_speech_model(_dir: &std::path::Path) -> Option<SpeechModel> {
+    warn!("no speech to text: this voice-listener was built without Vosk (feature `wake`)");
+    None
+}
+
+/// Every model that loads; a folder that does not is skipped with a warning.
+fn load_speech_models(dirs: &[std::path::PathBuf]) -> Vec<SpeechModel> {
+    dirs.iter()
+        .filter_map(|dir| load_speech_model(dir))
+        .collect()
+}
+
+#[cfg(feature = "wake")]
+fn text_of(models: &[SpeechModel], samples: &[i16], sample_rate: u32) -> Option<String> {
+    wake::transcribe_best(models, samples, sample_rate)
+}
+
+#[cfg(not(feature = "wake"))]
+fn text_of(_models: &[SpeechModel], _samples: &[i16], _sample_rate: u32) -> Option<String> {
+    None
 }
 
 #[cfg(feature = "wake")]
@@ -79,6 +136,10 @@ fn main() {
 }
 
 fn run(args: &Args) -> Result<u8> {
+    if let Some(file) = &args.transcribe {
+        return transcribe_file(file, &args.speech_model);
+    }
+
     let host = cpal::default_host();
 
     if args.list_devices {
@@ -121,6 +182,8 @@ fn run(args: &Args) -> Result<u8> {
         return run_wake(model, &source, &frames_rx, sample_rate);
     }
     let frame_len = (u64::from(sample_rate) * FRAME_MS / 1_000).max(1) as usize;
+    // Loaded before `armed`, so the model's load time is not inside the command.
+    let speech_model = load_speech_models(&args.speech_model);
     emit(&json!({
         "event": "armed",
         "device": device_name,
@@ -146,7 +209,14 @@ fn run(args: &Args) -> Result<u8> {
             Ok(Control::Quit) | Err(_) => return Ok(0),
             Ok(Control::Cancel | Control::Resume) => continue, // not recording: nothing to do
             Ok(Control::Start) => {
-                return record_one(&mut source, &frames_rx, &control_rx, frame_len, sample_rate)
+                return record_one(
+                    &mut source,
+                    &frames_rx,
+                    &control_rx,
+                    frame_len,
+                    sample_rate,
+                    &speech_model,
+                )
             }
             Ok(Control::Ping) => emit(&json!({"event": "pong"})),
             Ok(Control::Unknown) => emit(&json!({
@@ -196,6 +266,7 @@ fn record_one(
     control_rx: &Receiver<Control>,
     frame_len: usize,
     sample_rate: u32,
+    speech_model: &[SpeechModel],
 ) -> Result<u8> {
     let mut recorder = Recorder::new(RecorderConfig::default(), FRAME_MS);
     let mut buffered: Vec<i16> = Vec::with_capacity(frame_len * 2);
@@ -271,6 +342,8 @@ fn record_one(
                 "command recorded"
             );
             write_audio(data)?;
+            // Local speech to text of exactly this audio (ADR 0026).
+            let text = text_of(speech_model, data, sample_rate);
             emit(&json!({
                 "event": "done",
                 "reason": reason.as_str(),
@@ -280,11 +353,33 @@ fn record_one(
                 "wav_bytes": wav.len(),
                 "level_dbfs": level,
                 "dropped_chunks": dropped,
+                "text": text,
             }));
             Ok(0)
         }
         _ => Ok(0),
     }
+}
+
+/// Recognizes one WAV file and answers `{"event":"transcript","text":…}`; `text` is `null`
+/// when nothing was recognized. The microphone is never opened.
+fn transcribe_file(file: &std::path::Path, dirs: &[std::path::PathBuf]) -> Result<u8> {
+    let unreadable = Error::VoiceUnavailable {
+        reason: "cannot read the WAV file (16-bit PCM expected)",
+    };
+    let bytes = std::fs::read(file).map_err(|_| Error::VoiceUnavailable {
+        reason: "cannot read the WAV file (16-bit PCM expected)",
+    })?;
+    let (samples, sample_rate) = uropay_voice::read_wav_i16(&bytes).ok_or(unreadable)?;
+    let models = load_speech_models(dirs);
+    if models.is_empty() {
+        return Err(Error::VoiceUnavailable {
+            reason: "no speech model loaded (run scripts/fetch_vosk.sh)",
+        });
+    }
+    let text = text_of(&models, &samples, sample_rate);
+    emit(&json!({"event": event::TRANSCRIPT, "text": text}));
+    Ok(0)
 }
 
 /// Emits the recorded PCM as audio chunks; the app wraps it in a WAV in memory.

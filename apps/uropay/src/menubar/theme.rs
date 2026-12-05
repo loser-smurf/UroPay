@@ -1,4 +1,5 @@
-//! Look of the voice panel: palette, card, fonts, drawn badges and buttons.
+//! Look of UroPay's windows — the voice panel and the settings window share it: palette,
+//! card, fonts, widget style, drawn badges and buttons.
 //!
 //! Everything is drawn with egui primitives: no images, no extra crates. Fonts come from the
 //! system when they exist (`/System/Library/Fonts/Supplemental/Arial*.ttf`); otherwise egui's
@@ -20,6 +21,8 @@ const SEMIBOLD: &str = "uropay-semibold";
 /// Colors of one appearance (light or dark).
 #[derive(Clone, Copy)]
 pub struct Palette {
+    /// Window background behind the cards (settings window).
+    pub window: Color32,
     pub card: Color32,
     pub text: Color32,
     pub secondary: Color32,
@@ -38,6 +41,7 @@ pub struct Palette {
 pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
+            window: Color32::from_rgb(24, 24, 27),
             card: Color32::from_rgb(38, 38, 42),
             text: Color32::from_rgb(245, 245, 247),
             secondary: Color32::from_rgb(174, 174, 178),
@@ -52,6 +56,7 @@ pub fn palette(dark: bool) -> Palette {
         }
     } else {
         Palette {
+            window: Color32::from_rgb(242, 242, 246),
             card: Color32::from_rgb(252, 252, 253),
             text: Color32::from_rgb(29, 29, 31),
             secondary: Color32::from_rgb(110, 110, 115),
@@ -123,11 +128,103 @@ pub fn card(p: &Palette, radius: u8, margin: Margin) -> egui::Frame {
         .inner_margin(margin)
         .outer_margin(Margin::same(room))
         .shadow(Shadow {
-            offset: [0, 3],
-            blur: 12,
+            offset: [0, 4],
+            blur: 14,
             spread: 0,
-            color: Color32::from_black_alpha(60),
+            color: Color32::from_black_alpha(48),
         })
+}
+
+/// A flat card for a section of the settings window.
+pub fn section_card(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 12))
+}
+
+/// Installs the settings window's widget style for both appearances, so it follows the
+/// system switch between light and dark by itself.
+pub fn install_style(ctx: &egui::Context) {
+    for (theme, dark) in [(egui::Theme::Dark, true), (egui::Theme::Light, false)] {
+        let style = window_style(&ctx.style_of(theme), dark);
+        ctx.set_style_of(theme, style);
+    }
+}
+
+/// The widget style of the settings window, from the same palette as the voice panel:
+/// rounded controls, system-like fills, blue selection, comfortable spacing.
+fn window_style(base: &egui::Style, dark: bool) -> egui::Style {
+    let p = palette(dark);
+    let mut style = base.clone();
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.panel_fill = p.window;
+    visuals.window_fill = p.card;
+    visuals.extreme_bg_color = p.chip;
+    visuals.faint_bg_color = p.chip;
+    visuals.hyperlink_color = p.blue;
+    visuals.selection.bg_fill = p.blue.gamma_multiply(0.35);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.blue);
+    visuals.override_text_color = Some(p.text);
+    visuals.weak_text_color = Some(p.secondary);
+    let radius = CornerRadius::same(8);
+    for (widget, fill) in [
+        (&mut visuals.widgets.inactive, p.button),
+        (&mut visuals.widgets.hovered, p.button.gamma_multiply(1.12)),
+        (&mut visuals.widgets.active, p.button.gamma_multiply(0.9)),
+        (&mut visuals.widgets.open, p.button),
+    ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.corner_radius = radius;
+        widget.bg_stroke = Stroke::NONE;
+        widget.fg_stroke = Stroke::new(1.0_f32, p.text);
+    }
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.corner_radius = radius;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border);
+    style.visuals = visuals;
+
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 5.0);
+    style.spacing.interact_size.y = 28.0;
+    style.spacing.scroll.bar_width = 6.0;
+    style.text_styles = [
+        (egui::TextStyle::Heading, semibold(15.0)),
+        (egui::TextStyle::Body, regular(13.5)),
+        (egui::TextStyle::Button, regular(13.5)),
+        (egui::TextStyle::Small, regular(11.5)),
+        (egui::TextStyle::Monospace, FontId::monospace(12.5)),
+    ]
+    .into();
+    style
+}
+
+/// A blue primary button (white text), for the one main action of a section.
+pub fn primary<'a>(p: &Palette, text: &'a str) -> egui::Button<'a> {
+    egui::Button::new(
+        RichText::new(text)
+            .font(semibold(13.5))
+            .color(Color32::WHITE),
+    )
+    .fill(p.blue)
+    .corner_radius(CornerRadius::same(8))
+}
+
+/// A small drawn status dot and its text: no glyph needed from the font.
+pub fn status_dot(ui: &mut egui::Ui, color: Color32, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), 4.0, color);
+        ui.label(RichText::new(text).color(color));
+    });
 }
 
 /// A centered, wrapping label.
@@ -152,11 +249,11 @@ pub fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, font: FontId) {
 
 fn button(ui: &mut egui::Ui, text: &str, fill: Color32, color: Color32, width: f32) -> bool {
     ui.add_sized(
-        [width, 34.0],
-        egui::Button::new(RichText::new(text).font(semibold(14.0)).color(color))
+        [width, 30.0],
+        egui::Button::new(RichText::new(text).font(semibold(13.0)).color(color))
             .fill(fill)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(10)),
+            .corner_radius(CornerRadius::same(9)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
     .clicked()

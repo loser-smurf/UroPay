@@ -113,6 +113,8 @@ pub struct InMemoryStore {
 struct Inner {
     items: BTreeMap<Item, Vec<u8>>,
     faults: BTreeMap<(Item, Method), Error>,
+    /// Every `load`: on the real store each one is a Touch ID prompt for the wallet.
+    loads: usize,
 }
 
 impl InMemoryStore {
@@ -141,6 +143,13 @@ impl InMemoryStore {
             .lock()
             .map(|inner| inner.items.len())
             .unwrap_or(0)
+    }
+
+    /// How many times a secret was read. On the real store a wallet read is a Touch ID
+    /// prompt, so tests use this to prove an operation raises none.
+    #[must_use]
+    pub fn loads(&self) -> usize {
+        self.inner.lock().map(|inner| inner.loads).unwrap_or(0)
     }
 
     /// Whether the store holds nothing.
@@ -177,10 +186,11 @@ impl KeychainStore for InMemoryStore {
         if let Some(error) = self.take_fault(item, Method::Load) {
             return Err(error);
         }
-        let inner = self
+        let mut inner = self
             .inner
             .lock()
             .map_err(|_| store_error("fake store is poisoned"))?;
+        inner.loads += 1;
         inner
             .items
             .get(&item)

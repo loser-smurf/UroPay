@@ -32,6 +32,23 @@ const MAX_RESTARTS: u32 = 5;
 /// A listener that lived this long was healthy; its exit does not count as a failure streak.
 const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 
+/// The English model for commands (`scripts/fetch_vosk.sh`, ADR 0027). Not used for the wake
+/// word, which is Russian.
+pub const EN_MODEL_NAME: &str = "vosk-model-small-en-us-0.15";
+
+/// Speech-to-text models that are downloaded: Russian first, then English.
+#[must_use]
+pub fn speech_model_dirs() -> Vec<PathBuf> {
+    let Ok(models) = uropay_core::config::default_data_dir().map(|dir| dir.join("models")) else {
+        return Vec::new();
+    };
+    [MODEL_NAME, EN_MODEL_NAME]
+        .into_iter()
+        .map(|name| models.join(name))
+        .filter(|dir| model_present(dir))
+        .collect()
+}
+
 /// Where the model is expected, if the data directory is known.
 #[must_use]
 pub fn model_dir() -> Option<PathBuf> {

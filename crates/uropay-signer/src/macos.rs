@@ -128,7 +128,12 @@ impl KeychainStore for MacKeychain {
             .load_attributes(true)
             .load_data(false)
             .limit(1)
-            .ignore_legacy_keychains();
+            .ignore_legacy_keychains()
+            // An item behind Touch ID raises the system prompt even for an attribute
+            // lookup when the process has a window (seen in the settings window). For such
+            // items the lookup skips them and never prompts: their presence is told by the
+            // state file (`wallet.json`), not by the Keychain. Existence is not access.
+            .skip_authenticated_items(requires_presence(item));
 
         match options.search() {
             Ok(results) => Ok(!results.is_empty()),

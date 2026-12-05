@@ -53,6 +53,7 @@ pub async fn run(config: &Config, args: &AppArgs) -> Result<()> {
         Some(path) => {
             let intent_args = crate::cli::IntentArgs {
                 audio: None,
+                text: None,
                 response: Some(path.clone()),
                 model: args.model.clone(),
                 contacts: args.contacts.clone(),

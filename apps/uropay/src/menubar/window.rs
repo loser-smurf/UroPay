@@ -4,16 +4,16 @@
 //!
 //! - **write** secrets into the Keychain through the library calls the CLI uses:
 //!   `wallet::import` for the wallet (USER_PRESENCE item, address check, `wallet.json`),
-//!   `wallet::replace` to change it (the current key is read with Touch ID, both addresses
-//!   must match what the user was shown), `gemini_key::store` (replaces) / `delete` for the
-//!   Gemini key;
+//!   `wallet::replace` to change it (both addresses must match what the user was shown; no
+//!   key is read, so no Touch ID — that is only for a payment or a swap),
+//!   `gemini_key::store` (replaces) / `delete` for the Gemini key;
 //! - **check** that items exist with `exists`, which reads no secret and raises no prompt;
 //! - **save** non-secret settings and the RPC URL with `Config::save` (validated, `0600`,
 //!   atomic) — the same as `uropay settings`.
 //!
 //! - **voice** (ADR 0014): pick the microphone, test it through `voice-listener` (levels
 //!   only, no Gemini), and recognize one command through the same `voice` path as
-//!   `uropay voice` — that path reads the Gemini key (Touch ID). The result is shown as text;
+//!   `uropay voice` — that path reads the Gemini key (no Touch ID, ADR 0017). The result is shown as text;
 //!   no plan is built, nothing is signed.
 //!
 //! - **contacts**: the local address book (`contacts.json`) — list, add a name with a `0x`
@@ -23,8 +23,11 @@
 //! It never reads the wallet key, never shows a key, never prints the RPC URL, never signs and
 //! never sends. Secret fields are password fields over `Zeroizing<String>`; after use the buffer is
 //! wiped and egui's per-field state (its undo history holds copies of the text) is dropped.
-//! Keychain work runs on a worker thread so the window stays responsive while macOS shows
-//! the Touch ID prompt.
+//! Keychain work runs on a worker thread so the window stays responsive. Nothing here asks for
+//! Touch ID: it is asked only to sign a payment or a swap.
+//!
+//! The look is the voice panel's (`theme`): the same palette, rounded section cards, drawn
+//! status dots and one blue primary button per section.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -40,8 +43,16 @@ use uropay_signer::{
 };
 
 use super::text::{labels, Labels};
+use super::theme::{self, Palette};
 use super::usd;
 use crate::{macos_contacts, voice};
+
+/// Models offered in the list; any other valid name can be typed under «Other…».
+const MODEL_PRESETS: [&str; 3] = [
+    uropay_intent::DEFAULT_MODEL,
+    uropay_intent::FALLBACK_MODEL,
+    "gemini-3.5-flash",
+];
 
 /// Longest Gemini key accepted; real keys are about 40 characters.
 const MAX_GEMINI_KEY_LEN: usize = 256;
@@ -61,7 +72,7 @@ pub fn run() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(labels(ru).window_title)
-            .with_inner_size([500.0, 760.0])
+            .with_inner_size([520.0, 760.0])
             .with_min_inner_size([440.0, 480.0])
             .with_active(true),
         ..Default::default()
@@ -70,7 +81,11 @@ pub fn run() -> Result<(), String> {
     eframe::run_native(
         "UroPay",
         options,
-        Box::new(move |_creation| Ok(Box::new(SettingsWindow::new(path, loaded)))),
+        Box::new(move |creation| {
+            theme::install_fonts(&creation.egui_ctx);
+            theme::install_style(&creation.egui_ctx);
+            Ok(Box::new(SettingsWindow::new(path, loaded)))
+        }),
     )
     .map_err(|error| format!("window: {error}"))
 }
@@ -145,6 +160,8 @@ impl Status {
                 .and_then(|state| wallet::address(&state))
                 .ok()
                 .map(|address| address.to_string()),
+            // Never prompts: an item behind Touch ID is skipped by `exists`, so the
+            // imported address above is what tells that a wallet is there.
             wallet_in_keychain: keychain.exists(Item::WALLET).unwrap_or(false),
             gemini: keychain.exists(Item::GEMINI_KEY).unwrap_or(false),
         }
@@ -182,8 +199,10 @@ struct SettingsWindow {
     voice_responses: bool,
     sound_ducking: bool,
     voice_device: Option<String>,
-    /// Gemini model; empty means the built-in default.
+    /// Gemini model typed under «Other…»; the list choice is saved at once.
     gemini_model: String,
+    /// The «Other…» field is open.
+    model_custom: bool,
     devices: Vec<String>,
     devices_requested: bool,
     voice_progress: Option<String>,
@@ -254,6 +273,10 @@ impl SettingsWindow {
             sound_ducking: shown.sound_ducking,
             voice_device: shown.voice_device.clone(),
             gemini_model: shown.gemini_model.clone().unwrap_or_default(),
+            model_custom: shown
+                .gemini_model
+                .as_deref()
+                .is_some_and(|model| !MODEL_PRESETS.contains(&model)),
             devices: Vec::new(),
             devices_requested: false,
             voice_progress: None,
@@ -543,8 +566,8 @@ impl SettingsWindow {
         }
     }
 
-    /// Replaces the wallet: Touch ID for the current key, then the new key goes through
-    /// staging. The new key must derive the address the user was shown.
+    /// Replaces the wallet through staging; the new key must derive the address the user was
+    /// shown. Nothing is read from the Keychain, so there is no Touch ID prompt.
     fn replace_wallet(&mut self, ctx: &egui::Context) {
         let Some(shown) = self.replace_preview.take() else {
             return;
@@ -566,8 +589,6 @@ impl SettingsWindow {
                 }
                 let state = StateFile::default_path()?;
                 let store = MacKeychain::new();
-                // A replacement that stopped halfway earlier is finished or cleaned first.
-                wallet::recover_staging(&store, &state)?;
                 let old_address = wallet::address(&state)?;
                 let confirmation = ReplaceConfirmation::new(old_address, new_address);
                 let address = wallet::replace(&store, &state, &key, confirmation)?;
@@ -610,6 +631,102 @@ impl SettingsWindow {
         });
     }
 
+    /// The model in use: the saved one, or the built-in default.
+    fn current_model(&self) -> &str {
+        self.config
+            .as_ref()
+            .and_then(|config| config.gemini_model.as_deref())
+            .unwrap_or(uropay_intent::DEFAULT_MODEL)
+    }
+
+    /// Saves only the Gemini model, right away; the default is stored as «not set».
+    fn save_model(&mut self, model: &str) {
+        let labels = self.labels;
+        let Some(current) = &self.config else {
+            self.gemini_notice = Notice::error(labels.settings_unreadable);
+            return;
+        };
+        let mut next = current.clone();
+        next.gemini_model = stored_model(model);
+        let locale = self.locale();
+        match next.save(&self.path) {
+            Ok(()) => {
+                self.config = Some(next);
+                self.gemini_notice =
+                    Notice::ok(format!("{}: {}", labels.model_saved, model.trim()));
+            }
+            Err(error) => self.gemini_notice = Notice::error(error.localized(locale)),
+        }
+    }
+
+    /// Model choice: the presets, or «Other…» with a free name (checked by `Config::save`).
+    fn model_ui(&mut self, ui: &mut egui::Ui) {
+        let l = self.labels;
+        let current = self.current_model().to_owned();
+        let mut chosen: Option<String> = None;
+        let mut open_custom = false;
+        ui.horizontal(|ui| {
+            ui.weak(l.gemini_model);
+            let shown = if self.model_custom {
+                l.model_other.to_owned()
+            } else {
+                model_title(l, &current)
+            };
+            egui::ComboBox::from_id_salt("uropay.gemini-model")
+                .selected_text(shown)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for preset in MODEL_PRESETS {
+                        let selected = !self.model_custom && current == preset;
+                        if ui
+                            .selectable_label(selected, model_title(l, preset))
+                            .clicked()
+                        {
+                            chosen = Some(preset.to_owned());
+                        }
+                    }
+                    if ui
+                        .selectable_label(self.model_custom, l.model_other)
+                        .clicked()
+                    {
+                        open_custom = true;
+                    }
+                });
+        });
+        if let Some(model) = chosen {
+            self.model_custom = false;
+            if model != current {
+                self.save_model(&model);
+            }
+        } else if open_custom && !self.model_custom {
+            self.model_custom = true;
+            self.gemini_model = if MODEL_PRESETS.contains(&current.as_str()) {
+                String::new()
+            } else {
+                current.clone()
+            };
+        }
+        if self.model_custom {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.gemini_model)
+                        .hint_text("gemini-…")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(220.0),
+                );
+                let model = self.gemini_model.trim().to_owned();
+                let ready = !model.is_empty() && model != current && !self.busy();
+                if ui
+                    .add_enabled(ready, theme::primary(&pal(ui), l.model_apply))
+                    .clicked()
+                {
+                    self.save_model(&model);
+                }
+            });
+        }
+        ui.small(l.model_note);
+    }
+
     /// Builds the next configuration from the fields; `clear_rpc` removes the endpoint.
     fn save_settings(&mut self, ctx: &egui::Context, clear_rpc: bool) {
         let labels = self.labels;
@@ -648,9 +765,6 @@ impl SettingsWindow {
         next.voice_responses = self.voice_responses;
         next.sound_ducking = self.sound_ducking;
         next.voice_device = self.voice_device.clone();
-        let model = self.gemini_model.trim();
-        next.gemini_model =
-            (!model.is_empty() && model != uropay_intent::DEFAULT_MODEL).then(|| model.to_owned());
         if clear_rpc {
             next.rpc_url = None;
         } else if !self.rpc_input.trim().is_empty() {
@@ -679,24 +793,26 @@ impl SettingsWindow {
         let l = self.labels;
         egui::Grid::new("status")
             .num_columns(2)
-            .spacing([16.0, 6.0])
+            .spacing([18.0, 8.0])
             .show(ui, |ui| {
-                ui.label(l.network);
+                ui.weak(l.network);
                 ui.label("Ethereum Sepolia · 11155111");
                 ui.end_row();
 
-                ui.label(l.wallet);
+                ui.weak(l.wallet);
                 match &self.status.address {
-                    Some(address) => ui.monospace(address),
-                    None => ui.weak(l.not_imported),
-                };
+                    Some(address) => {
+                        ui.monospace(short_target(address)).on_hover_text(address);
+                    }
+                    None => presence(ui, false, "", l.not_imported),
+                }
                 ui.end_row();
 
-                ui.label(l.gemini_key);
+                ui.weak(l.gemini_key);
                 presence(ui, self.status.gemini, l.present, l.missing);
                 ui.end_row();
 
-                ui.label(l.rpc);
+                ui.weak(l.rpc);
                 let rpc = self
                     .config
                     .as_ref()
@@ -710,8 +826,8 @@ impl SettingsWindow {
                 );
                 ui.end_row();
             });
-        ui.add_space(4.0);
-        ui.weak(l.network_note);
+        ui.add_space(2.0);
+        ui.small(l.network_note);
     }
 
     fn wallet_ui(&mut self, ui: &mut egui::Ui) {
@@ -772,7 +888,7 @@ impl SettingsWindow {
                         ui.label(l.replace_new_address);
                         ui.monospace(address);
                     });
-                    ui.colored_label(ui.visuals().warn_fg_color, l.replace_note);
+                    ui.colored_label(pal(ui).orange, l.replace_note);
                 }
                 ui.horizontal(|ui| {
                     if self.replace_preview.is_none() {
@@ -783,7 +899,7 @@ impl SettingsWindow {
                             self.preview_replacement();
                         }
                     } else if ui
-                        .add_enabled(ready, egui::Button::new(l.replace_confirm))
+                        .add_enabled(ready, theme::primary(&pal(ui), l.replace_confirm))
                         .clicked()
                     {
                         self.replace_wallet(ui.ctx());
@@ -795,15 +911,18 @@ impl SettingsWindow {
                         forget_field(ui.ctx(), wallet_field());
                     }
                 });
-            } else if ui.add_enabled(ready, egui::Button::new(l.import)).clicked() {
+            } else if ui
+                .add_enabled(ready, theme::primary(&pal(ui), l.import))
+                .clicked()
+            {
                 self.import_wallet(ui.ctx());
             }
-            ui.weak(l.wallet_note);
+            ui.small(l.wallet_note);
         }
         if matches!(self.running(), Some(Job::ImportWallet | Job::ReplaceWallet)) {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(l.waiting_touch_id);
+                ui.label(l.saving_key);
             });
         }
         notice_ui(ui, self.wallet_notice.as_ref());
@@ -832,7 +951,10 @@ impl SettingsWindow {
             } else {
                 l.save_to_keychain
             };
-            if ui.add_enabled(ready, egui::Button::new(save)).clicked() {
+            if ui
+                .add_enabled(ready, theme::primary(&pal(ui), save))
+                .clicked()
+            {
                 self.store_gemini(ui.ctx());
             }
             if self.status.gemini {
@@ -848,6 +970,8 @@ impl SettingsWindow {
                 }
             }
         });
+        ui.add_space(4.0);
+        self.model_ui(ui);
         notice_ui(ui, self.gemini_notice.as_ref());
     }
 
@@ -858,7 +982,7 @@ impl SettingsWindow {
             .as_ref()
             .is_some_and(|config| config.rpc_url.is_some());
 
-        ui.label(l.rpc_url);
+        ui.weak(l.rpc_url);
         // A keyed endpoint is a secret: masked while typed, never shown back.
         ui.add(
             egui::TextEdit::singleline(&mut *self.rpc_input)
@@ -875,37 +999,29 @@ impl SettingsWindow {
 
         egui::Grid::new("settings")
             .num_columns(2)
-            .spacing([16.0, 6.0])
+            .spacing([18.0, 8.0])
             .show(ui, |ui| {
-                ui.label(l.slippage);
+                ui.weak(l.slippage);
                 ui.add(egui::TextEdit::singleline(&mut self.slippage).desired_width(90.0));
                 ui.end_row();
 
-                ui.label(l.per_payment);
+                ui.weak(l.per_payment);
                 ui.add(egui::TextEdit::singleline(&mut self.per_payment).desired_width(90.0));
                 ui.end_row();
 
-                ui.label(l.daily);
+                ui.weak(l.daily);
                 ui.add(egui::TextEdit::singleline(&mut self.daily).desired_width(90.0));
                 ui.end_row();
 
-                ui.label(l.swap_per);
+                ui.weak(l.swap_per);
                 ui.add(egui::TextEdit::singleline(&mut self.swap_per).desired_width(90.0));
                 ui.end_row();
 
-                ui.label(l.swap_daily);
+                ui.weak(l.swap_daily);
                 ui.add(egui::TextEdit::singleline(&mut self.swap_daily).desired_width(90.0));
                 ui.end_row();
 
-                ui.label(l.gemini_model);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.gemini_model)
-                        .hint_text(uropay_intent::DEFAULT_MODEL)
-                        .desired_width(200.0),
-                );
-                ui.end_row();
-
-                ui.label(l.language);
+                ui.weak(l.language);
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.locale, Locale::En, "English");
                     ui.selectable_value(&mut self.locale, Locale::Ru, "Русский");
@@ -919,7 +1035,7 @@ impl SettingsWindow {
         ui.horizontal(|ui| {
             let writable = self.config.is_some();
             if ui
-                .add_enabled(writable, egui::Button::new(l.save_settings))
+                .add_enabled(writable, theme::primary(&pal(ui), l.save_settings))
                 .clicked()
             {
                 self.save_settings(ui.ctx(), false);
@@ -939,7 +1055,7 @@ impl SettingsWindow {
             let mut remove: Option<String> = None;
             egui::Grid::new("uropay.contacts")
                 .num_columns(3)
-                .spacing([12.0, 4.0])
+                .spacing([12.0, 6.0])
                 .striped(true)
                 .show(ui, |ui| {
                     for contact in &self.contacts {
@@ -983,7 +1099,7 @@ impl SettingsWindow {
             let ready =
                 !self.contact_name.trim().is_empty() && !self.contact_target.trim().is_empty();
             if ui
-                .add_enabled(ready, egui::Button::new(l.add_contact))
+                .add_enabled(ready, theme::primary(&pal(ui), l.add_contact))
                 .clicked()
             {
                 self.add_contact();
@@ -992,7 +1108,7 @@ impl SettingsWindow {
                 self.import_contacts(ui.ctx());
             }
         });
-        ui.weak(l.contacts_note);
+        ui.small(l.contacts_note);
         notice_ui(ui, self.contacts_notice.as_ref());
     }
 
@@ -1025,7 +1141,7 @@ impl SettingsWindow {
                     self.load_devices(ui.ctx());
                 }
             });
-            ui.weak(l.mic_save_hint);
+            ui.small(l.mic_save_hint);
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {
@@ -1040,7 +1156,7 @@ impl SettingsWindow {
                 }
             });
             if !self.status.gemini {
-                ui.weak(l.needs_gemini);
+                ui.small(l.needs_gemini);
             }
         });
 
@@ -1055,7 +1171,7 @@ impl SettingsWindow {
                 }
             });
             if job == Job::Recognize && understanding {
-                ui.weak(l.audio_not_kept);
+                ui.small(l.audio_not_kept);
             }
         }
         notice_ui(ui, self.voice_notice.as_ref());
@@ -1076,31 +1192,38 @@ impl eframe::App for SettingsWindow {
 
         let busy = self.busy();
         let running = self.running();
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let l = self.labels;
-                section(ui, l.status, |ui| self.status_ui(ui));
-                ui.add_enabled_ui(!busy, |ui| {
-                    section(ui, l.wallet_section, |ui| self.wallet_ui(ui));
-                    section(ui, l.gemini_section, |ui| self.gemini_ui(ui));
-                });
-                section(ui, l.voice_section, |ui| self.voice_ui(ui));
-                ui.add_enabled_ui(!busy, |ui| {
-                    section(ui, l.contacts_section, |ui| self.contacts_ui(ui));
-                    section(ui, l.settings_section, |ui| self.settings_ui(ui));
-                });
-                let shown_elsewhere = matches!(
-                    running,
-                    Some(Job::ImportWallet | Job::MicTest | Job::Recognize)
-                );
-                if busy && !shown_elsewhere {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(l.busy);
+        let fill = theme::palette(ctx.style().visuals.dark_mode).window;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(16, 6)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let l = self.labels;
+                    section(ui, l.status, |ui| self.status_ui(ui));
+                    ui.add_enabled_ui(!busy, |ui| {
+                        section(ui, l.wallet_section, |ui| self.wallet_ui(ui));
+                        section(ui, l.gemini_section, |ui| self.gemini_ui(ui));
                     });
-                }
+                    section(ui, l.voice_section, |ui| self.voice_ui(ui));
+                    ui.add_enabled_ui(!busy, |ui| {
+                        section(ui, l.contacts_section, |ui| self.contacts_ui(ui));
+                        section(ui, l.settings_section, |ui| self.settings_ui(ui));
+                    });
+                    let shown_elsewhere = matches!(
+                        running,
+                        Some(Job::ImportWallet | Job::MicTest | Job::Recognize)
+                    );
+                    if busy && !shown_elsewhere {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(l.busy);
+                        });
+                    }
+                });
             });
-        });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1123,35 +1246,54 @@ fn labels_for(locale: Locale) -> &'static Labels {
     labels(locale == Locale::Ru)
 }
 
+/// The voice panel's palette for the appearance this window is drawn in.
+fn pal(ui: &egui::Ui) -> Palette {
+    theme::palette(ui.visuals().dark_mode)
+}
+
+/// A section: a small header above a rounded card, as on the voice panel.
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(8.0);
-    ui.heading(title);
-    ui.add_space(4.0);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    let p = pal(ui);
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(title)
+                .font(theme::semibold(13.0))
+                .color(p.secondary),
+        );
+    });
+    ui.add_space(2.0);
+    theme::section_card(&p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         body(ui);
     });
 }
 
+/// A drawn dot and a word: green when present, orange when missing.
 fn presence(ui: &mut egui::Ui, present: bool, yes: &str, no: &str) {
+    let p = pal(ui);
     if present {
-        ui.colored_label(
-            egui::Color32::from_rgb(0x2e, 0x9e, 0x5b),
-            format!("● {yes}"),
-        );
+        theme::status_dot(ui, p.green, yes);
     } else {
-        ui.colored_label(egui::Color32::from_rgb(0xc0, 0x6c, 0x00), format!("○ {no}"));
+        theme::status_dot(ui, p.orange, no);
     }
 }
 
+/// The result of the last action of a section, in a tinted strip.
 fn notice_ui(ui: &mut egui::Ui, notice: Option<&Notice>) {
     if let Some(notice) = notice {
-        let color = if notice.ok {
-            egui::Color32::from_rgb(0x2e, 0x9e, 0x5b)
-        } else {
-            egui::Color32::from_rgb(0xd0, 0x3a, 0x2f)
-        };
-        ui.colored_label(color, &notice.text);
+        let p = pal(ui);
+        let color = if notice.ok { p.green } else { p.red };
+        ui.add_space(2.0);
+        egui::Frame::new()
+            .fill(color.gamma_multiply(0.12))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.colored_label(color, &notice.text);
+            });
     }
 }
 
@@ -1234,6 +1376,24 @@ pub(super) fn describe_intent(l: &Labels, intent: &Intent) -> String {
     line
 }
 
+/// What is written to `config.json`: the default model is stored as «not set», so a later
+/// change of the default reaches this user too.
+fn stored_model(model: &str) -> Option<String> {
+    let model = model.trim();
+    (!model.is_empty() && model != uropay_intent::DEFAULT_MODEL).then(|| model.to_owned())
+}
+
+/// «gemini-3.1-flash-lite — fast (default)» for a preset, the bare name otherwise.
+fn model_title(l: &Labels, model: &str) -> String {
+    let note = match model {
+        uropay_intent::DEFAULT_MODEL => l.model_lite,
+        uropay_intent::FALLBACK_MODEL => l.model_reserve,
+        "gemini-3.5-flash" => l.model_flash,
+        _ => return model.to_owned(),
+    };
+    format!("{model} — {note}")
+}
+
 /// Same rule as `uropay settings --voice-device`.
 fn device_name_is_acceptable(name: &str) -> bool {
     let name = name.trim();
@@ -1262,7 +1422,35 @@ fn gemini_key_is_plausible(key: &str) -> bool {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-    use super::{device_name_is_acceptable, gemini_key_is_plausible, progress_label};
+    use super::{
+        device_name_is_acceptable, gemini_key_is_plausible, model_title, progress_label,
+        stored_model, MODEL_PRESETS,
+    };
+
+    #[test]
+    fn the_default_model_is_stored_as_not_set() {
+        assert_eq!(stored_model(uropay_intent::DEFAULT_MODEL), None);
+        assert_eq!(stored_model("  "), None);
+        assert_eq!(
+            stored_model(" gemini-3.5-flash "),
+            Some("gemini-3.5-flash".to_owned())
+        );
+    }
+
+    #[test]
+    fn every_preset_is_a_valid_model_name_with_a_title() {
+        let l = labels(true);
+        for preset in MODEL_PRESETS {
+            uropay_core::config::validate_model_name(preset).expect(preset);
+            assert!(model_title(l, preset).starts_with(preset));
+            assert_ne!(
+                model_title(l, preset),
+                preset,
+                "{preset} has no description"
+            );
+        }
+        assert_eq!(model_title(l, "gemini-x"), "gemini-x");
+    }
     use crate::menubar::text::labels;
     use crate::voice::UNDERSTANDING;
 

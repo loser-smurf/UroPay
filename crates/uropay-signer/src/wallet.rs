@@ -7,7 +7,12 @@
 //! | [`import`] | второй ключ не перезаписывает первый молча; адрес сохраняется в состояние |
 //! | [`load`] | ключ читается через системный промпт, адрес **пересчитывается** и сверяется с состоянием |
 //! | [`delete`] | только явной командой, с показом адреса и сверкой этого адреса |
-//! | [`replace`] | новый ключ проверяется до удаления старого; промежуточная копия — в staging |
+//! | [`replace`] | старый адрес сверяется с показанным; промежуточная копия — в staging |
+//!
+//! **Touch ID only for a payment or a swap.** [`load`] is the only operation that reads the
+//! key, and only signing calls it. Import, replacement and deletion never read the key back:
+//! the address is computed from the key in memory before it is written, and the old address
+//! is checked against the state file. A test counts the reads.
 //!
 //! The address is never trusted from the state file: it is recomputed from the key and compared.
 //! A mismatch is [`Error::AddressMismatch`], `ErrorKind::Security`, and the key is dropped (and
@@ -84,22 +89,10 @@ pub fn import(store: &dyn KeychainStore, state: &StateFile, key: &WalletKey) -> 
         return Err(Error::KeyAlreadyExists);
     }
 
+    // The address comes from the key in memory: reading it back would be a Touch ID prompt.
     let address = key.address()?;
 
     store.store(Item::WALLET, key.as_secret_bytes())?;
-
-    let stored = match read_back(store, Item::WALLET) {
-        Ok(stored) => stored,
-        Err(error) => {
-            let _ = store.delete(Item::WALLET);
-            return Err(error);
-        }
-    };
-
-    if stored.address()? != address {
-        let _ = store.delete(Item::WALLET);
-        return Err(store_error("stored key derives another address"));
-    }
 
     if let Err(error) = state.save(&WalletState::raw(address)) {
         let _ = store.delete(Item::WALLET);
@@ -140,10 +133,10 @@ pub fn address(state: &StateFile) -> Result<Address> {
     state.address()
 }
 
-/// Deletes the wallet, if the confirmation matches both the stored address and the key.
+/// Deletes the wallet, if the confirmation matches the stored address.
 ///
-/// The key is read first on purpose: deletion is destructive, so the user must be present and
-/// the address they saw must be the address of the key that is about to be removed.
+/// The key is not read: Touch ID belongs to signing a payment or a swap. The address the
+/// user saw must be the imported one, and the explicit command is the confirmation.
 ///
 /// # Errors
 ///
@@ -155,8 +148,9 @@ pub fn delete(
     state: &StateFile,
     confirmation: DeleteConfirmation,
 ) -> Result<Address> {
-    let stored = load(store, state)?;
-    let stored_address = stored.address()?;
+    // The address the user was shown is checked against the state file, not by reading the
+    // key: deleting must not raise Touch ID.
+    let stored_address = address(state)?;
 
     if stored_address != confirmation.address() {
         return Err(Error::ConfirmationRequired);
@@ -183,9 +177,11 @@ pub fn delete(
 ///
 /// Order matters and is deliberate:
 ///
-/// 1. the current key is read and must match both the state file and `confirmation.old_address`;
+/// Order matters and is deliberate, and nothing reads a key (no Touch ID):
+///
+/// 1. the state file's address must match `confirmation.old_address`;
 /// 2. the new key's address must match `confirmation.new_address`;
-/// 3. the new key goes into the staging item and is read back;
+/// 3. a staging item left behind is cleared, and the new key goes into staging;
 /// 4. only then the old key is deleted and the new one written in place;
 /// 5. the state file is updated, and staging removed last.
 ///
@@ -196,7 +192,6 @@ pub fn delete(
 /// # Errors
 ///
 /// - [`Error::ConfirmationRequired`] if either address does not match;
-/// - [`Error::KeyAlreadyExists`] if a previous replacement left staging behind;
 /// - store and state-file errors.
 pub fn replace(
     store: &dyn KeychainStore,
@@ -210,40 +205,21 @@ pub fn replace(
         return Err(Error::ConfirmationRequired);
     }
 
-    let current = load(store, state)?;
-    if current.address()? != confirmation.old_address {
-        return Err(Error::ConfirmationRequired);
-    }
-    drop(current);
-
     let new_address = new_key.address()?;
     if new_address != confirmation.new_address {
         return Err(Error::ConfirmationRequired);
     }
 
-    if store.exists(Item::WALLET_STAGING)? {
-        return Err(Error::KeyAlreadyExists);
+    // A staging item left by an interrupted replacement is cleared first. Its absence is not
+    // an error, and nothing is read: reading would be a Touch ID prompt.
+    match store.delete(Item::WALLET_STAGING) {
+        Ok(()) | Err(Error::KeyNotFound) => {}
+        Err(error) => return Err(error),
     }
-
     store.store(Item::WALLET_STAGING, new_key.as_secret_bytes())?;
-
-    let staged = read_back(store, Item::WALLET_STAGING)?;
-    if staged.address()? != new_address {
-        let _ = store.delete(Item::WALLET_STAGING);
-        return Err(store_error("staged key derives another address"));
-    }
-    drop(staged);
 
     store.delete(Item::WALLET)?;
     store.store(Item::WALLET, new_key.as_secret_bytes())?;
-
-    let written = read_back(store, Item::WALLET)?;
-    if written.address()? != new_address {
-        return Err(store_error(
-            "replaced key derives another address; the new key is kept in staging",
-        ));
-    }
-    drop(written);
 
     state.save(&WalletState::raw(new_address))?;
     store.delete(Item::WALLET_STAGING)?;
@@ -554,6 +530,26 @@ mod tests {
         f.store
             .fail_once(Item::WALLET, Method::Load, Error::AuthUnavailable);
         assert_eq!(address(&f.state).expect("address"), address_one());
+    }
+
+    #[test]
+    fn only_signing_reads_the_key_so_only_signing_asks_for_touch_id() {
+        let f = Fixture::new();
+        import(&f.store, &f.state, &key_one()).expect("import");
+        replace(
+            &f.store,
+            &f.state,
+            &key_two(),
+            ReplaceConfirmation::new(address_one(), address_two()),
+        )
+        .expect("replace");
+        assert_eq!(address(&f.state).expect("address"), address_two());
+        delete(&f.store, &f.state, DeleteConfirmation::new(address_two())).expect("delete");
+        assert_eq!(f.store.loads(), 0, "import, replace and delete read no key");
+
+        import(&f.store, &f.state, &key_one()).expect("import again");
+        load(&f.store, &f.state).expect("load");
+        assert_eq!(f.store.loads(), 1, "signing is the one read");
     }
 
     #[test]

@@ -4,18 +4,21 @@
 #   target/vosk/lib/libvosk.dylib    Vosk 0.3.42 for macOS (x86_64 + arm64), install name
 #                                    rewritten to @rpath/libvosk.dylib
 #   ~/Library/Application Support/UroPay/models/vosk-model-small-ru-0.22
-#                                    small Russian model, 45 MB on disk
+#                                    small Russian model, 45 MB on disk: the wake word and
+#                                    Russian commands (ADR 0026)
+#   ~/Library/Application Support/UroPay/models/vosk-model-small-en-us-0.15
+#                                    small English model, 40 MB: English commands (ADR 0027)
 #
-# Both archives are pinned by SHA-256; a mismatch stops the script and nothing is installed.
+# Every archive is pinned by SHA-256; a mismatch stops the script and nothing is installed.
 # Prints the library folder on stdout (for VOSK_LIB_DIR); everything else goes to stderr.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 LIB_URL="https://github.com/alphacep/vosk-api/releases/download/v0.3.42/vosk-osx-0.3.42.zip"
 LIB_SHA="65395f196c9d0583d79949142b25560acaf9c295f36284e18433097f3adb0ea1"
-MODEL_NAME="vosk-model-small-ru-0.22"
-MODEL_URL="https://alphacephei.com/vosk/models/$MODEL_NAME.zip"
-MODEL_SHA="961d5ff98a17f4aa6de69864d0aa71fa5bac682301d2b5d17a3f24c5c99a46d4"
+# name sha256, one model per line; each comes from https://alphacephei.com/vosk/models/
+MODELS_PINNED="vosk-model-small-ru-0.22 961d5ff98a17f4aa6de69864d0aa71fa5bac682301d2b5d17a3f24c5c99a46d4
+vosk-model-small-en-us-0.15 30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498"
 
 LIB_DIR="$PWD/target/vosk/lib"
 MODELS="$HOME/Library/Application Support/UroPay/models"
@@ -53,9 +56,11 @@ if [[ ! -f "$LIB_DIR/libvosk.dylib" ]]; then
     log "library ready: $LIB_DIR/libvosk.dylib"
 fi
 
-# --- model ---------------------------------------------------------------------------------
-if [[ ! -d "$MODELS/$MODEL_NAME/am" ]]; then
-    fetch "$MODEL_URL" "$MODEL_SHA" "$WORK/model.zip"
+# --- models --------------------------------------------------------------------------------
+while read -r MODEL_NAME MODEL_SHA; do
+    [[ -d "$MODELS/$MODEL_NAME/am" ]] && continue
+    fetch "https://alphacephei.com/vosk/models/$MODEL_NAME.zip" "$MODEL_SHA" "$WORK/model.zip"
+    rm -rf "$WORK/model"
     mkdir -p "$WORK/model"
     unzip -q "$WORK/model.zip" -d "$WORK/model"
     [[ -d "$WORK/model/$MODEL_NAME/am" ]] || fail "unexpected model archive layout"
@@ -64,6 +69,6 @@ if [[ ! -d "$MODELS/$MODEL_NAME/am" ]]; then
     rm -rf "${MODELS:?}/$MODEL_NAME"
     mv "$WORK/model/$MODEL_NAME" "$MODELS/$MODEL_NAME"
     log "model ready: $MODELS/$MODEL_NAME"
-fi
+done <<<"$MODELS_PINNED"
 
 echo "$LIB_DIR"

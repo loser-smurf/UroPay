@@ -180,6 +180,11 @@ pub trait Confirm: Sync {
     ///
     /// [`Error::AuthCancelled`] for anything but a confirmation; I/O errors as they are.
     fn confirm(&self, card: &[String], locale: uropay_core::Locale) -> Result<()>;
+
+    /// Touch ID passed and the key is in memory: the transaction is being signed and sent.
+    /// Only for display (the voice panel shrinks to a small progress pill); the default
+    /// does nothing.
+    fn authorized(&self) {}
 }
 
 /// The terminal: prints the card and requires the user to type [`CONFIRM_WORD`].
@@ -467,7 +472,10 @@ pub async fn send_transfer_confirmed_by(
     journal.upsert(record(id, Kind::Transfer, plan.nonce(), now))?;
 
     let key = match wallet::load(&MacKeychain::new(), &state) {
-        Ok(key) => key,
+        Ok(key) => {
+            confirm.authorized();
+            key
+        }
         Err(error) => {
             limits.release(now_unix(), usd)?;
             journal.mark(id, OperationStatus::Failed, None, now_unix())?;
@@ -714,7 +722,10 @@ pub async fn send_swap_confirmed_by(
     journal.upsert(record(swap_id, Kind::Swap, swap_nonce, now))?;
 
     let key = match wallet::load(&MacKeychain::new(), &state) {
-        Ok(key) => key,
+        Ok(key) => {
+            confirm.authorized();
+            key
+        }
         Err(error) => {
             limits.release(now_unix(), usd)?;
             if needs_approve {

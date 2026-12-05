@@ -2,9 +2,10 @@
 //!
 //! The path is deliberately one-way:
 //!
-//! 1. read **one** audio clip, or a saved answer for an offline check;
-//! 2. Gemini sees that clip and a fixed instruction — no address, balance, contact, key or
-//!    endpoint (stage 5.3);
+//! 1. take **one** command: a WAV clip recognized on this Mac (`--audio`), its text
+//!    (`--text`), or a saved answer for an offline check;
+//! 2. Gemini sees only the command text and a fixed instruction — no audio, address, balance,
+//!    key or endpoint (stage 5.3, ADR 0026);
 //! 3. the answer is parsed by `uropay_intent::Intent::from_model_json`, which rejects
 //!    unknown actions, extra fields, wrong types and ambiguity instead of guessing;
 //! 4. the recipient is resolved **locally**: an address the user said, the address book, or
@@ -18,8 +19,6 @@
 
 use std::path::{Path, PathBuf};
 
-use zeroize::Zeroizing;
-
 use uropay_chain::{ChainClient, Holdings};
 use uropay_core::config;
 use uropay_core::plan::ChainSnapshot;
@@ -27,7 +26,7 @@ use uropay_core::UsdCents;
 use uropay_core::{
     plan_transfer, Config, Error, Result, SwapAction, Token, TokenAmount, TransferAction,
 };
-use uropay_intent::{Book, Intent, RecipientRef, Target, MAX_AUDIO_BYTES};
+use uropay_intent::{Book, Intent, RecipientRef, Target};
 use uropay_policy::usd::{eth_cents, usdc_cents};
 use uropay_signer::StateFile;
 use uropay_uniswap::{best_quote, min_amount_out, plan_swap, SwapSnapshot};
@@ -35,46 +34,6 @@ use uropay_uniswap::{best_quote, min_amount_out, plan_swap, SwapSnapshot};
 use crate::cli::IntentArgs;
 use crate::flow::{now_unix, SWAP_LIFETIME_SECS};
 use crate::rpc_url;
-
-/// Reads the audio of one command, refusing anything oversized before a request.
-fn read_audio(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let metadata = std::fs::metadata(path).map_err(|source| Error::AudioRead {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() > MAX_AUDIO_BYTES as u64 {
-        return Err(Error::AudioTooLarge {
-            max_bytes: MAX_AUDIO_BYTES,
-        });
-    }
-    let bytes = std::fs::read(path).map_err(|source| Error::AudioRead {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if bytes.is_empty() {
-        return Err(Error::AudioTooLarge { max_bytes: 0 });
-    }
-    Ok(Zeroizing::new(bytes))
-}
-
-/// The MIME type of a supported audio file, from its extension.
-fn mime_for(path: &Path) -> Result<&'static str> {
-    match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("wav") => Ok("audio/wav"),
-        Some("mp3") => Ok("audio/mpeg"),
-        Some("m4a") => Ok("audio/mp4"),
-        Some("ogg") => Ok("audio/ogg"),
-        Some("webm") => Ok("audio/webm"),
-        _ => Err(Error::IntentInvalid {
-            reason: "unsupported audio type",
-        }),
-    }
-}
 
 /// Names from the address book, for the Gemini request (ADR 0018). Only names; a missing or
 /// unreadable book gives an empty list — resolution reports that problem later, by name.
@@ -96,7 +55,7 @@ pub(crate) fn contact_names(book: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Understands one command. The Gemini key is read only when there is audio to send.
+/// Understands one command. The Gemini key is read only when there is a command to send.
 pub(crate) async fn understand(
     config: &Config,
     args: &IntentArgs,
@@ -118,22 +77,20 @@ pub(crate) async fn understand(
         return Intent::from_model_json(&text);
     }
 
-    let audio_path = args.audio.as_deref().ok_or(Error::IntentInvalid {
-        reason: "no audio command and no saved answer",
-    })?;
-    let path = PathBuf::from(audio_path);
-    let mime = mime_for(&path)?;
-    let audio = read_audio(&path)?;
+    // The command as text: recognized on this Mac from the WAV file, or given as is.
+    let text = match (&args.audio, &args.text) {
+        (Some(audio), _) => crate::voice::transcribe_file(Path::new(audio))?,
+        (None, Some(text)) => text.clone(),
+        (None, None) => {
+            return Err(Error::IntentInvalid {
+                reason: "no command: give --audio, --text or --response",
+            })
+        }
+    };
 
-    // Read the key once, right before the request; a Touch ID cancel is an error and the
-    // audio is dropped without a request.
     let key = crate::gemini_key::load()?;
     let client = uropay_intent::Client::new(key, &crate::voice::model_for(config, &args.model))?;
-    tracing::info!(
-        model = client.model(),
-        bytes = audio.len(),
-        "one command goes to Gemini"
-    );
+    tracing::info!(model = client.model(), "one command goes to Gemini as text");
     let book = args.contacts.clone().unwrap_or_else(|| {
         data_dir
             .join("contacts.json")
@@ -141,7 +98,7 @@ pub(crate) async fn understand(
             .into_owned()
     });
     let names = contact_names(Some(&book));
-    crate::voice::understand_checked(&client, &audio, mime, &names).await
+    crate::voice::understand_checked(&client, &text, &names).await
 }
 
 /// A recipient after local resolution.
@@ -389,32 +346,4 @@ fn print_plan_footer(id: &str, expires_at_unix: u64) {
     println!("Expires:   unix {expires_at_unix}");
     println!();
     println!("Planned, not signed: review the amount and the recipient, then run `uropay send`.");
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
-
-    use std::path::Path;
-
-    use super::mime_for;
-
-    #[test]
-    fn audio_extensions_map_to_gemini_mime_types() {
-        assert_eq!(mime_for(Path::new("a.wav")).expect("wav"), "audio/wav");
-        assert_eq!(mime_for(Path::new("a.MP3")).expect("mp3"), "audio/mpeg");
-        assert_eq!(mime_for(Path::new("a.m4a")).expect("m4a"), "audio/mp4");
-        assert_eq!(mime_for(Path::new("a.ogg")).expect("ogg"), "audio/ogg");
-        assert_eq!(mime_for(Path::new("a.webm")).expect("webm"), "audio/webm");
-    }
-
-    #[test]
-    fn an_unknown_audio_type_is_refused_before_a_request() {
-        for path in ["a.txt", "a", "a.flac"] {
-            assert_eq!(
-                mime_for(Path::new(path)).expect_err("refused").kind(),
-                uropay_core::ErrorKind::Security
-            );
-        }
-    }
 }

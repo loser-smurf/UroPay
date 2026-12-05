@@ -118,9 +118,14 @@ pub struct SwapArgs {
 /// Arguments of `uropay intent`.
 #[derive(Debug, Args)]
 pub struct IntentArgs {
-    /// Audio file with exactly one spoken command (wav, mp3, m4a, ogg or webm).
-    #[arg(long, conflicts_with = "response")]
+    /// 16-bit PCM WAV file with exactly one spoken command. Recognized on this Mac; only
+    /// its text goes to Gemini.
+    #[arg(long, conflicts_with_all = ["response", "text"])]
     pub audio: Option<String>,
+    /// The command as text, as the local recognizer would give it (number words are turned
+    /// into digits the same way).
+    #[arg(long, conflicts_with = "response")]
+    pub text: Option<String>,
     /// A saved Gemini answer, for offline checks and tests. Validated exactly the same way.
     #[arg(long, conflicts_with = "audio")]
     pub response: Option<String>,
@@ -235,7 +240,7 @@ pub struct SettingsArgs {
     /// Forget the preferred microphone.
     #[arg(long, conflicts_with = "voice_device")]
     pub clear_voice_device: bool,
-    /// Gemini model name, e.g. `gemini-3.5-flash-lite`.
+    /// Gemini model name, e.g. `gemini-3.1-flash-lite`.
     #[arg(long)]
     pub gemini_model: Option<String>,
     /// Go back to the built-in Gemini model.

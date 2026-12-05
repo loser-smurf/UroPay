@@ -59,6 +59,8 @@ pub mod event {
     pub const WAKE: &str = "wake";
     /// Device enumeration answer.
     pub const DEVICES: &str = "devices";
+    /// `--transcribe <file>`: the text recognized on this Mac (`text`, or `null`).
+    pub const TRANSCRIPT: &str = "transcript";
 }
 
 #[cfg(test)]

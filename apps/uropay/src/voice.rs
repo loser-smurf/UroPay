@@ -7,28 +7,38 @@
 //! 2. send `start` — the only activation, explicit and user-initiated;
 //! 3. collect framed events and audio; the listener enforces 3 s / 1.2 s / 15 s;
 //! 4. `no_speech` and `cancelled` become errors and nothing is sent;
-//! 5. otherwise the WAV is built in memory, sent to Gemini, validated by
-//!    `uropay_intent::Intent::from_model_json` and planned by the usual planner.
+//! 5. otherwise the listener has already turned the command into text **on this Mac**
+//!    (Vosk, ADR 0026); number words become digits locally, and only that text goes to
+//!    Gemini, which answers JSON. The answer is validated by
+//!    `uropay_intent::Intent::from_model_json`, its amount is checked against the local
+//!    text, and it is planned by the usual planner.
 //!
-//! Ctrl-C during a recording sends `cancel` to the listener: the process stays alive until
-//! it answers `done`, and no audio is produced. No audio file is written and no transcript
-//! is kept. The listener has no access to the wallet key.
+//! Audio never leaves the Mac. Ctrl-C during a recording sends `cancel` to the listener: the
+//! process stays alive until it answers `done`, and no audio is produced. No audio file is
+//! written and no transcript is kept. The listener has no access to the wallet key.
 
 use std::io::{BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
-use zeroize::Zeroizing;
 
 use uropay_core::{Config, Error, Result};
-use uropay_intent::MAX_AUDIO_BYTES;
 use uropay_voice::frame::{read_frame, OwnedFrame};
 use uropay_voice::ipc::event;
-use uropay_voice::wav_16k_mono;
 
 use crate::cli::{IntentArgs, VoiceArgs};
 use crate::intent;
+
+/// Largest command kept in memory, in bytes of 16-bit audio (about four minutes at 16 kHz;
+/// the listener stops a command at 15 s).
+const MAX_AUDIO_BYTES: usize = 8 * 1024 * 1024;
+
+/// The local speech models (`scripts/fetch_vosk.sh`) that are downloaded: Russian and
+/// English. The listener keeps the most confident text of the two.
+fn speech_models() -> Vec<std::path::PathBuf> {
+    crate::menubar::wake::speech_model_dirs()
+}
 
 /// What the listener said about one command. Lives in memory only; never written to disk.
 pub struct Recording {
@@ -36,6 +46,9 @@ pub struct Recording {
     pub sample_rate: u32,
     /// The 15 s cap cut the command short.
     pub truncated: bool,
+    /// The command as text, recognized on this Mac by the listener's Vosk model. `None`
+    /// without the model or when nothing was recognized.
+    pub text: Option<String>,
     samples: Vec<i16>,
 }
 
@@ -158,6 +171,11 @@ impl Listener {
         }
         if args.list_devices {
             command.arg("--list-devices");
+        } else {
+            // The command is turned into text on this Mac, in Russian or English.
+            for model in speech_models() {
+                command.arg("--speech-model").arg(model);
+            }
         }
 
         let mut child = command.spawn().map_err(|_| Error::VoiceUnavailable {
@@ -275,6 +293,10 @@ impl Listener {
                                 "send" => Ok(Recording {
                                     sample_rate,
                                     truncated,
+                                    text: value
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .map(ToOwned::to_owned),
                                     samples,
                                 }),
                                 _ => match value.get("reason").and_then(Value::as_str) {
@@ -374,33 +396,49 @@ pub fn record(device: Option<&str>, on_event: &mut dyn FnMut(&str)) -> Result<Re
     record_command(&listener_args(device, false), on_event)
 }
 
-/// Sends one recording to Gemini and validates the answer strictly. Reads the Gemini key
-/// from the Keychain (Touch ID). Never plans, signs or sends.
+/// The command text of a recording, or why there is none. Nothing is sent without it:
+/// audio never goes to Gemini.
 ///
 /// # Errors
 ///
-/// Keychain, Gemini and strict-intent errors.
+/// [`Error::VoiceUnavailable`] without the local speech model, [`Error::VoiceNoSpeech`]
+/// when it recognized nothing.
+fn command_text(recording: &Recording) -> Result<&str> {
+    match recording.text.as_deref().map(str::trim) {
+        Some(text) if !text.is_empty() => Ok(text),
+        _ if speech_models().is_empty() => Err(Error::VoiceUnavailable {
+            reason: "the local speech model is missing: run scripts/fetch_vosk.sh",
+        }),
+        _ => Err(Error::VoiceNoSpeech),
+    }
+}
+
+/// Sends the text of one recording to Gemini and validates the answer strictly. Reads the
+/// Gemini key from the Keychain (no Touch ID). Never plans, signs or sends.
+///
+/// # Errors
+///
+/// [`command_text`] errors, Keychain, Gemini and strict-intent errors.
 pub async fn understand(
     recording: &Recording,
     model: &str,
     contacts: Option<&str>,
 ) -> Result<uropay_intent::Intent> {
-    let wav = Zeroizing::new(wav_16k_mono(
-        &uropay_voice::condition(&uropay_voice::to_send_rate(
-            &recording.samples,
-            recording.sample_rate,
-        )),
-        uropay_voice::SEND_RATE,
-    ));
+    let text = command_text(recording)?;
     let key = crate::gemini_key::load()?;
     let client = uropay_intent::Client::new(key, model)?;
     let names = intent::contact_names(contacts);
-    understand_checked(&client, &wav, "audio/wav", &names).await
+    understand_checked(&client, text, &names).await
 }
 
-/// Understands one command the way every voice path does: the transcript and the intent
-/// are asked in parallel from the same audio, and the intent must agree with what was
-/// said ([`cross_check`]).
+/// The local text as it is sent and checked: number words → digits, scrubbed, capped.
+pub(crate) fn local_command(text: &str) -> uropay_intent::Transcript {
+    uropay_intent::Transcript::from_untrusted(&uropay_intent::digits(text))
+}
+
+/// Understands one command the way every voice path does: the local text goes to Gemini,
+/// and the intent must agree with that same local text ([`cross_check`]) — the amount in
+/// Gemini's JSON is checked against digits made on this Mac.
 ///
 /// # Errors
 ///
@@ -408,15 +446,12 @@ pub async fn understand(
 /// [`Error::CommandIncomplete`] from the cross-check.
 pub(crate) async fn understand_checked(
     client: &uropay_intent::Client,
-    audio: &[u8],
-    mime: &str,
+    text: &str,
     names: &[String],
 ) -> Result<uropay_intent::Intent> {
-    let (transcript, intent) = tokio::join!(
-        client.transcribe_with_contacts(audio, mime, names),
-        client.understand_with_contacts(audio, mime, names)
-    );
-    cross_check(intent, transcript.as_ref().ok())
+    let local = local_command(text);
+    let understood = client.understand_text(&local, names).await?;
+    cross_check(understood.intent, Some(&local))
 }
 
 /// Reports the length of one command without Gemini and without a plan.
@@ -491,7 +526,7 @@ pub const UNDERSTANDING: &str = "understanding";
 /// What the settings window shows after recognition: what was said and what it means.
 /// Each half fails on its own, so a failed transcript does not hide the intent.
 pub struct Recognition {
-    /// Verbatim text, from a separate Gemini request (ADR 0015). Display-only.
+    /// The command as recognized on this Mac, with digits — exactly what went to Gemini.
     pub transcript: Result<uropay_intent::Transcript>,
     /// The strictly validated intent, from the usual request.
     pub intent: Result<uropay_intent::Intent>,
@@ -542,13 +577,13 @@ pub fn model_for(config: &Config, requested: &str) -> String {
     }
 }
 
-/// Recognition for the settings window: one command, then two independent Gemini requests
-/// in parallel — the transcript and the intent. One Keychain read (one Touch ID).
-/// Never plans, signs or sends.
+/// Recognition for the settings window and the voice panel: one command, recognized on this
+/// Mac, then one Gemini request with its text. Never plans, signs or sends.
 ///
 /// # Errors
 ///
-/// Recording and Keychain errors; Gemini errors are reported per half in [`Recognition`].
+/// Recording errors and [`command_text`] errors; Gemini errors are reported in
+/// [`Recognition::intent`], next to what was said.
 pub async fn recognize(
     config: &Config,
     device: Option<&str>,
@@ -559,32 +594,84 @@ pub async fn recognize(
     let recording = record_command(&args, on_event);
     drop(duck);
     let recording = recording?;
+    let local = local_command(command_text(&recording)?);
 
     on_event(UNDERSTANDING);
-    let wav = Zeroizing::new(wav_16k_mono(
-        &uropay_voice::condition(&uropay_voice::to_send_rate(
-            &recording.samples,
-            recording.sample_rate,
-        )),
-        uropay_voice::SEND_RATE,
-    ));
     let key = crate::gemini_key::load()?;
     let names = intent::contact_names(None);
     let client = uropay_intent::Client::new(key, &model_for(config, &args.model))?;
-    let (transcript, understood) = tokio::join!(
-        client.transcribe_with_contacts(&wav, "audio/wav", &names),
-        client.understand_detailed(&wav, "audio/wav", &names)
-    );
-    let (intent, json) = match understood {
+    let (intent, json) = match client.understand_text(&local, &names).await {
         Ok(understood) => (understood.intent, Some(understood.json)),
         Err(error) => (Err(error), None),
     };
-    let intent = cross_check(intent, transcript.as_ref().ok());
+    let intent = cross_check(intent, Some(&local));
     Ok(Recognition {
-        transcript,
+        transcript: Ok(local),
         intent,
         json,
     })
+}
+
+/// Recognizes a 16-bit PCM WAV file on this Mac through the listener (`--transcribe`), for
+/// `uropay intent --audio` and the recognition check. The file never leaves the Mac.
+///
+/// # Errors
+///
+/// [`Error::VoiceUnavailable`] without the speech model or for an unreadable file,
+/// [`Error::VoiceNoSpeech`] when nothing was recognized.
+pub fn transcribe_file(path: &std::path::Path) -> Result<String> {
+    let models = speech_models();
+    if models.is_empty() {
+        return Err(Error::VoiceUnavailable {
+            reason: "the local speech model is missing: run scripts/fetch_vosk.sh",
+        });
+    }
+    let mut command = listener_command();
+    for model in models {
+        command.arg("--speech-model").arg(model);
+    }
+    command
+        .arg("--transcribe")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = command.spawn().map_err(|_| Error::VoiceUnavailable {
+        reason: "cannot start the voice listener",
+    })?;
+    let stdout = child.stdout.take().ok_or(Error::VoiceUnavailable {
+        reason: "the voice listener has no stdout",
+    })?;
+    let mut reader = BufReader::new(stdout);
+    let answer = loop {
+        match read_frame(&mut reader) {
+            Ok(Some(OwnedFrame::Event(value))) => {
+                match value.get("event").and_then(Value::as_str) {
+                    Some(event::TRANSCRIPT) => break Ok(value),
+                    Some(event::ERROR) => {
+                        break Err(Error::VoiceUnavailable {
+                            reason: "the voice listener could not read the file",
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Some(OwnedFrame::Audio { .. })) => {}
+            Ok(None) | Err(_) => {
+                break Err(Error::VoiceUnavailable {
+                    reason: "the voice listener exited",
+                })
+            }
+        }
+    };
+    let _ = child.wait();
+    answer?
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or(Error::VoiceNoSpeech)
 }
 
 /// Runs `uropay voice` (plan only; `--record-only`; `--list-devices`).
@@ -610,6 +697,7 @@ pub async fn run(config: &Config, args: &VoiceArgs) -> Result<()> {
     let intent = capture_intent(config, &args.model, device, args.contacts.as_deref()).await?;
     let intent_args = IntentArgs {
         audio: None,
+        text: None,
         response: None,
         model: args.model.clone(),
         contacts: args.contacts.clone(),
@@ -623,6 +711,37 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
     use super::{levels_of, Levels};
+
+    #[test]
+    fn local_number_words_check_the_amount_gemini_returns() {
+        use super::{cross_check, local_command};
+        use uropay_core::Error;
+        use uropay_intent::Intent;
+
+        // What Vosk writes: words, lowercase, no punctuation.
+        let local = local_command("свапни ноль целых одну десятую доллара на эфир");
+        assert_eq!(local.as_str(), "свапни 0.1 доллара на эфир");
+        let swap = |amount: &str| {
+            Intent::from_model_json(&format!(
+                r#"{{"action":"swap","token_in":"USDC","token_out":"ETH","amount_in":"{amount}"}}"#
+            ))
+            .expect("valid")
+        };
+        assert_eq!(
+            cross_check(Ok(swap("0.1")), Some(&local)).expect("agrees"),
+            swap("0.1")
+        );
+        assert!(matches!(
+            cross_check(Ok(swap("1")), Some(&local)),
+            Err(Error::AmountMismatch { .. })
+        ));
+        let cents = local_command("переведи виталику пятьдесят центов");
+        let transfer = Intent::from_model_json(
+            r#"{"action":"transfer","recipient":"Виталик","token":"USDC","amount":"0.5"}"#,
+        )
+        .expect("valid");
+        assert!(cross_check(Ok(transfer), Some(&cents)).is_ok());
+    }
 
     #[test]
     fn the_cross_check_refuses_what_was_not_said_and_keeps_what_was() {

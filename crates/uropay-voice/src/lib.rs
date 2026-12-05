@@ -26,7 +26,7 @@ pub mod recorder;
 pub mod wake;
 
 pub use condition::{condition, to_send_rate, SEND_RATE};
-pub use frame::{read_frame, wav_16k_mono, write_frame, Frame, OwnedFrame};
+pub use frame::{read_frame, read_wav_i16, wav_16k_mono, write_frame, Frame, OwnedFrame};
 pub use ipc::Control;
 pub use recorder::{
     DoneReason, Recorder, RecorderConfig, Step, FRAME_MS, MAX_DURATION_MS, MAX_RECORDING_BYTES,
