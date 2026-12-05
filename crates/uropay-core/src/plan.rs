@@ -32,11 +32,16 @@ use crate::token::Token;
 /// Gas used by a plain ETH transfer: no calldata, no contract, exactly 21000.
 pub const ETH_TRANSFER_GAS: u64 = 21_000;
 
-/// Gas ceiling for an ERC-20 `transfer`.
+/// Gas floor for an ERC-20 `transfer`, and the limit when the node gave no estimate.
 ///
-/// A worst-case `transfer` to a fresh holder is ~51k; 65k leaves headroom. Overpaying on
-/// the ceiling is cheaper than a revert, and the receipt refunds what was not used.
+/// Not enough on its own: Sepolia USDC measured 54 644 to an existing holder but 154 139 to
+/// an address that never held it. So the plan takes the node's estimate plus a quarter
+/// ([`transfer_gas_limit`]) and never goes below this floor.
 pub const ERC20_TRANSFER_GAS: u64 = 65_000;
+
+/// Most gas an ERC-20 `transfer` may be given. Unused gas is refunded; the cap only bounds
+/// the fee ceiling the user is shown.
+pub const ERC20_TRANSFER_GAS_CEILING: u64 = 300_000;
 
 /// Longest life a transfer plan may have: five minutes.
 ///
@@ -65,6 +70,9 @@ pub struct ChainSnapshot {
     pub max_priority_fee_per_gas: U256,
     /// Unix time the plan is built at.
     pub now_unix: u64,
+    /// The node's `eth_estimateGas` for the token transfer; `None` for ETH or when there is
+    /// no estimate. See [`transfer_gas_limit`].
+    pub token_gas_estimate: Option<u64>,
 }
 
 /// A planned transfer. Immutable once built.
@@ -122,7 +130,7 @@ pub fn plan_transfer(
         return Err(Error::FeeInconsistent);
     }
 
-    let gas_limit = gas_limit(action.token);
+    let gas_limit = transfer_gas_limit(action.token, snapshot.token_gas_estimate);
     let fee_ceiling = U256::from(gas_limit)
         .checked_mul(snapshot.max_fee_per_gas)
         .ok_or(Error::Overflow)?;
@@ -206,7 +214,28 @@ fn derive_id(
     OperationId::from_bytes(id)
 }
 
-/// Gas ceiling for a transfer of `token`.
+/// Gas limit for a transfer of `token`: exactly 21 000 for ETH; for a token the estimate
+/// plus a quarter, at least [`ERC20_TRANSFER_GAS`] and at most
+/// [`ERC20_TRANSFER_GAS_CEILING`].
+#[must_use]
+pub const fn transfer_gas_limit(token: Token, estimate: Option<u64>) -> u64 {
+    if token.is_native() {
+        return ETH_TRANSFER_GAS;
+    }
+    let Some(estimate) = estimate else {
+        return ERC20_TRANSFER_GAS;
+    };
+    let padded = estimate.saturating_add(estimate / 4);
+    if padded < ERC20_TRANSFER_GAS {
+        ERC20_TRANSFER_GAS
+    } else if padded > ERC20_TRANSFER_GAS_CEILING {
+        ERC20_TRANSFER_GAS_CEILING
+    } else {
+        padded
+    }
+}
+
+/// Gas ceiling for a transfer of `token` without an estimate.
 #[must_use]
 pub const fn gas_limit(token: Token) -> u64 {
     if token.is_native() {
@@ -326,7 +355,8 @@ impl fmt::Display for TransferPlan {
 }
 
 /// ABI calldata for `transfer(address,uint256)`.
-fn transfer_calldata(to: Recipient, amount: U256) -> Vec<u8> {
+#[must_use]
+pub fn transfer_calldata(to: Recipient, amount: U256) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(4 + 32 + 32);
     bytes.extend_from_slice(&TRANSFER_SELECTOR);
     bytes.extend_from_slice(&[0u8; 12]);
@@ -388,7 +418,25 @@ mod tests {
             max_fee_per_gas: U256::from(MAX_FEE_PER_GAS),
             max_priority_fee_per_gas: U256::from(1u64),
             now_unix: 1_700_000_000,
+            token_gas_estimate: None,
         }
+    }
+
+    #[test]
+    fn the_token_gas_follows_the_estimate_within_bounds() {
+        use super::{transfer_gas_limit, ERC20_TRANSFER_GAS_CEILING};
+        // Sepolia USDC to an address that never held it: 154 139 measured.
+        assert_eq!(transfer_gas_limit(Token::Usdc, Some(154_139)), 192_673);
+        // To an existing holder: 54 644 → the floor.
+        assert_eq!(transfer_gas_limit(Token::Usdc, Some(54_644)), 68_305);
+        assert_eq!(transfer_gas_limit(Token::Usdc, Some(10_000)), 65_000);
+        assert_eq!(transfer_gas_limit(Token::Usdc, None), 65_000);
+        assert_eq!(
+            transfer_gas_limit(Token::Usdc, Some(u64::MAX)),
+            ERC20_TRANSFER_GAS_CEILING
+        );
+        // ETH is exactly 21 000 whatever the node says.
+        assert_eq!(transfer_gas_limit(Token::Eth, Some(500_000)), 21_000);
     }
 
     #[test]

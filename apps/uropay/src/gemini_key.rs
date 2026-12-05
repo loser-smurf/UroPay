@@ -38,13 +38,22 @@ pub fn mark_current() -> Result<()> {
     secure_fs::write_atomic_private(&path, b"").map_err(|source| Error::StateWrite { path, source })
 }
 
-/// Stores a new Gemini key (no Touch ID) and marks it current.
+/// Stores a Gemini key (no Touch ID) and marks it current. An existing key is replaced:
+/// typing a new key and pressing save is the confirmation, and this key guards no funds.
 ///
 /// # Errors
 ///
-/// The Keychain errors of `store`; the marker errors of [`mark_current`].
+/// The Keychain errors of `store` and `delete`; the marker errors of [`mark_current`].
 pub fn store(secret: &[u8]) -> Result<()> {
-    MacKeychain::new().store(Item::GEMINI_KEY, secret)?;
+    let keychain = MacKeychain::new();
+    if keychain.exists(Item::GEMINI_KEY)? {
+        keychain.delete(Item::GEMINI_KEY)?;
+    }
+    // The old key is gone and the new one is in memory: one retry before giving up, so a
+    // transient error does not leave the user without any key.
+    if keychain.store(Item::GEMINI_KEY, secret).is_err() {
+        keychain.store(Item::GEMINI_KEY, secret)?;
+    }
     mark_current()
 }
 

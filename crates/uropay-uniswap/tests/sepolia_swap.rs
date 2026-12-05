@@ -17,10 +17,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alloy_primitives::Address;
 
 use uropay_chain::ChainClient;
-use uropay_core::{Limits, Result, SwapAction, Token, TokenAmount};
+use uropay_core::{Error, Limits, Result, SwapAction, Token, TokenAmount};
 use uropay_uniswap::{
-    gas_limit, min_amount_out, plan_swap, quote_exact_input_single, simulate, Simulation,
-    SwapSnapshot, FEE_TIER, SUPPORTED_FEE_TIERS,
+    best_quote, gas_limit, min_amount_out, plan_swap, quote_exact_input_single, simulate,
+    Simulation, SwapSnapshot, FEE_TIER, SUPPORTED_FEE_TIERS,
 };
 
 const RPC: &str = "https://ethereum-sepolia-rpc.publicnode.com";
@@ -44,15 +44,27 @@ async fn quotes_every_supported_fee_tier() -> Result<()> {
     let client = ChainClient::connect(RPC).await?;
     let amount = TokenAmount::parse(Token::Eth, "0.01")?;
 
+    let mut quoted = 0;
     for fee in SUPPORTED_FEE_TIERS {
-        let quote = quote_exact_input_single(&client, Token::Eth, Token::Usdc, amount, fee).await?;
-        println!(
-            "fee {fee}: 0.01 ETH -> {} (pool {})",
-            quote.amount_out(),
-            quote.pool()
-        );
-        assert!(!quote.amount_out().is_zero(), "fee {fee} has liquidity");
+        match quote_exact_input_single(&client, Token::Eth, Token::Usdc, amount, fee).await {
+            Ok(quote) => {
+                println!(
+                    "fee {fee}: 0.01 ETH -> {} (pool {})",
+                    quote.amount_out(),
+                    quote.pool()
+                );
+                assert!(!quote.amount_out().is_zero(), "fee {fee} has liquidity");
+                quoted += 1;
+            }
+            // Not every tier has to exist on a testnet.
+            Err(Error::PoolNotFound { .. }) => println!("fee {fee}: no pool"),
+            Err(error) => return Err(error),
+        }
     }
+    assert!(quoted > 0, "at least one tier quotes");
+
+    let best = best_quote(&client, Token::Eth, Token::Usdc, amount).await?;
+    println!("best: fee {} -> {}", best.fee_tier(), best.amount_out());
 
     Ok(())
 }

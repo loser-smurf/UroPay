@@ -9,8 +9,9 @@
 //! | 3000 | `0x6ce0896e…f59b50` | `0x1f4147941b3d1e` |
 //! | 10000 | `0x6418eec7…b47c47` | `0x615de8dfd06e18` |
 //!
-//! The 1% pool (`10000`) also gave the best quote for 1 ETH → USDC, so it is the default.
-//! Other tiers stay supported because the quote code takes the tier as an argument.
+//! The 1% pool (`10000`) gave the best quote for 1 ETH → USDC then, so [`FEE_TIER`] is
+//! kept for valuation-free callers and tests. Planning uses [`crate::best_quote`]: pool
+//! prices on a testnet drift, so every tier is quoted and the best one is pinned.
 //!
 //! The result is pinned into a [`Quote`]: amounts, tier and pool address. A quote is not
 //! an authorization; it is the input to a plan, and it is re-checked before signing.
@@ -25,8 +26,9 @@ use crate::abi;
 /// The direct WETH/USDC pool UroPay quotes by default, in hundredths of a basis point.
 pub const FEE_TIER: u32 = 10_000;
 
-/// Fee tiers UroPay is willing to quote on Sepolia.
-pub const SUPPORTED_FEE_TIERS: [u32; 3] = [500, 3_000, 10_000];
+/// Fee tiers UroPay is willing to quote on Sepolia: every standard Uniswap v3 tier.
+/// [`crate::best_quote`] tries all of them and keeps the one that pays the most.
+pub const SUPPORTED_FEE_TIERS: [u32; 4] = [100, 500, 3_000, 10_000];
 
 /// A quote from QuoterV2, pinned to one pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

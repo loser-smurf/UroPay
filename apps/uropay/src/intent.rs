@@ -30,7 +30,7 @@ use uropay_core::{
 use uropay_intent::{Book, Intent, RecipientRef, Target, MAX_AUDIO_BYTES};
 use uropay_policy::usd::{eth_cents, usdc_cents};
 use uropay_signer::StateFile;
-use uropay_uniswap::{min_amount_out, plan_swap, quote_exact_input_single, SwapSnapshot, FEE_TIER};
+use uropay_uniswap::{best_quote, min_amount_out, plan_swap, SwapSnapshot};
 
 use crate::cli::IntentArgs;
 use crate::flow::{now_unix, SWAP_LIFETIME_SECS};
@@ -141,7 +141,7 @@ pub(crate) async fn understand(
             .into_owned()
     });
     let names = contact_names(Some(&book));
-    client.understand_with_contacts(&audio, mime, &names).await
+    crate::voice::understand_checked(&client, &audio, mime, &names).await
 }
 
 /// A recipient after local resolution.
@@ -220,8 +220,7 @@ async fn usd_value(network: &ChainClient, token: Token, amount: TokenAmount) -> 
     if token == Token::Usdc {
         usdc_cents(amount)
     } else {
-        let quote =
-            quote_exact_input_single(network, Token::Eth, Token::Usdc, amount, FEE_TIER).await?;
+        let quote = best_quote(network, Token::Eth, Token::Usdc, amount).await?;
         eth_cents(amount, quote.amount_out())
     }
 }
@@ -264,6 +263,9 @@ pub async fn run(config: &Config, args: &IntentArgs) -> Result<()> {
             Err(Error::CommandIncomplete { missing }) => format!("incomplete {missing}"),
             Err(Error::CommandNotUnderstood) => "unsupported".to_owned(),
             Err(Error::SpokenAddressRejected) => "refused address".to_owned(),
+            Err(Error::AmountMismatch { .. } | Error::AmountUnverified) => {
+                "refused amount".to_owned()
+            }
             Err(error) => return Err(error),
         };
         println!("{line}");
@@ -302,6 +304,8 @@ pub async fn run_intent(config: &Config, args: &IntentArgs, intent: Intent) -> R
         Intent::Transfer(transfer) => {
             let resolved = resolve_recipient(&network, &book_path, &transfer.recipient).await?;
             let (to, label) = (resolved.address, resolved.label);
+            let token_gas_estimate =
+                crate::flow::token_transfer_gas(&network, sender, to, transfer.amount).await;
             let snapshot = ChainSnapshot {
                 chain: network.chain(),
                 balance: balance_of(transfer.token, &holdings),
@@ -310,6 +314,7 @@ pub async fn run_intent(config: &Config, args: &IntentArgs, intent: Intent) -> R
                 max_fee_per_gas: fees.max_fee_per_gas,
                 max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
                 now_unix: now,
+                token_gas_estimate,
             };
             let plan = plan_transfer(
                 TransferAction {
@@ -341,14 +346,7 @@ pub async fn run_intent(config: &Config, args: &IntentArgs, intent: Intent) -> R
                     max_bps: uropay_core::MAX_SLIPPAGE_BPS,
                 });
             }
-            let quote = quote_exact_input_single(
-                &network,
-                swap.token_in,
-                swap.token_out,
-                swap.amount_in,
-                FEE_TIER,
-            )
-            .await?;
+            let quote = best_quote(&network, swap.token_in, swap.token_out, swap.amount_in).await?;
             let action = SwapAction {
                 token_in: swap.token_in,
                 token_out: swap.token_out,

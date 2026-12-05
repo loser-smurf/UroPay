@@ -39,7 +39,7 @@ use uropay_core::config;
 use uropay_core::plan::{plan_transfer, ChainSnapshot};
 use uropay_core::{Config, Recipient, Result, Token, TokenAmount, TransferAction};
 use uropay_signer::StateFile;
-use uropay_uniswap::{min_amount_out, quote_exact_input_single, FEE_TIER};
+use uropay_uniswap::{best_quote, min_amount_out};
 
 use crate::cli::{Cli, Command, PlanArgs, QuoteArgs, SendArgs, SwapArgs};
 
@@ -239,6 +239,7 @@ async fn plan(config: &Config, args: PlanArgs) -> Result<()> {
         max_fee_per_gas: fees.max_fee_per_gas,
         max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
         now_unix: flow::now_unix(),
+        token_gas_estimate: flow::token_transfer_gas(&client, sender, recipient, amount).await,
     };
 
     let action = TransferAction {
@@ -276,7 +277,7 @@ async fn quote(config: &Config, args: QuoteArgs) -> Result<()> {
     let amount_in = TokenAmount::parse(token_in, &args.amount)?;
 
     let client = ChainClient::connect(rpc_url(config)?).await?;
-    let quote = quote_exact_input_single(&client, token_in, token_out, amount_in, FEE_TIER).await?;
+    let quote = best_quote(&client, token_in, token_out, amount_in).await?;
     let floor = min_amount_out(&quote, config.slippage_bps)?;
 
     i18n::say(

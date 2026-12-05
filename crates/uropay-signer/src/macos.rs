@@ -122,10 +122,13 @@ impl KeychainStore for MacKeychain {
             .class(ItemClass::generic_password())
             .service(item.service)
             .account(item.account)
+            // Attributes only, never the secret. Without any `load_*` flag
+            // `SecItemCopyMatching` succeeds with no result, and the search reports an empty
+            // list even when the item is there.
+            .load_attributes(true)
             .load_data(false)
-            .ignore_legacy_keychains()
-            // An attribute lookup must not raise a prompt: existence is not access.
-            .skip_authenticated_items(true);
+            .limit(1)
+            .ignore_legacy_keychains();
 
         match options.search() {
             Ok(results) => Ok(!results.is_empty()),

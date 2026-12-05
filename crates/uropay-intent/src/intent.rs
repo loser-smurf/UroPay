@@ -347,8 +347,307 @@ pub(crate) fn validate_ens_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+impl Intent {
+    /// The amount the command moves: the transfer amount or the swap input. `None` for a
+    /// balance request.
+    #[must_use]
+    pub const fn amount(&self) -> Option<TokenAmount> {
+        match self {
+            Self::Transfer(transfer) => Some(transfer.amount),
+            Self::Swap(swap) => Some(swap.amount_in),
+            Self::Balance => None,
+        }
+    }
+}
+
+/// Whether the amount of `intent` agrees with the numbers written in `transcript`.
+///
+/// The transcript and the intent are two separate readings of the same audio. When the
+/// transcript has numbers in digits and none of them is the intent's amount, the two
+/// readings disagree on how much money moves ("0.1" heard, "1" understood), and the command
+/// must not go further. A transcript without digits cannot be compared digit by digit; it is
+/// accepted only if it says some number at all (a number word, "полтора", "десятку", the
+/// singular "доллар"), because an amount with no number in the speech was invented. An
+/// intent without an amount is always accepted.
+#[must_use]
+pub fn amount_agrees_with_transcript(intent: &Intent, transcript: &str) -> bool {
+    let Some(amount) = intent.amount() else {
+        return true;
+    };
+    let words: Vec<String> = transcript
+        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
+        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if !words.iter().any(|word| is_number(word)) {
+        return says_a_number(transcript);
+    }
+    heard_amounts(&words, amount.token())
+        .into_iter()
+        .any(|heard| heard == amount.base_units())
+}
+
+fn is_number(word: &str) -> bool {
+    word.bytes().any(|b| b.is_ascii_digit())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b',')
+}
+
+/// Every amount the words can mean, in base units of `token`: each number as said; a number
+/// before "цент…" / "cent…" as hundredths; and "X доллар… Y цент…" as X + Y/100.
+fn heard_amounts(words: &[String], token: Token) -> Vec<alloy_primitives::U256> {
+    let parse = |word: &str| {
+        TokenAmount::parse(token, &word.replace(',', "."))
+            .ok()
+            .map(TokenAmount::base_units)
+    };
+    let is_cents = |word: Option<&String>| {
+        word.is_some_and(|word| word.starts_with("цент") || word.starts_with("cent"))
+    };
+    let is_dollars = |word: Option<&String>| {
+        word.is_some_and(|word| ONE_UNIT.iter().any(|unit| word.starts_with(unit)))
+    };
+    let hundred = alloy_primitives::U256::from(100u8);
+
+    let mut heard = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        if !is_number(word) {
+            continue;
+        }
+        let Some(value) = parse(word) else {
+            continue;
+        };
+        // "50 центов" is half a dollar, never fifty.
+        if is_cents(words.get(index + 1)) {
+            heard.push(value / hundred);
+        } else {
+            heard.push(value);
+        }
+        if is_dollars(words.get(index + 1)) && is_cents(words.get(index + 3)) {
+            if let Some(cents) = words
+                .get(index + 2)
+                .filter(|next| is_number(next))
+                .and_then(|next| parse(next))
+            {
+                heard.push(value + cents / hundred);
+            }
+        }
+    }
+    heard
+}
+
+/// Whether `transcript` asks to BUY without saying what to pay with.
+///
+/// UroPay swaps an exact input. "купи 0.01 эфира" names only what is received; the model
+/// tends to turn it into a sale of 0.01 ETH. The paid side follows "на" / "за" ("купи эфир
+/// на 5 долларов", "купи долларов на 0.01 эфира"); without a number after it, the amount to
+/// pay was not said and the command is incomplete.
+#[must_use]
+pub fn buy_without_payment(transcript: &str) -> bool {
+    let words: Vec<String> = transcript
+        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
+        .map(|word| word.trim_matches(|c| c == '.' || c == ',').to_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let Some(verb) = words
+        .iter()
+        .position(|word| BUY_VERBS.contains(&word.as_str()))
+    else {
+        return false;
+    };
+    let Some(pay) = words[verb..]
+        .iter()
+        .position(|word| PAY_WITH.contains(&word.as_str()))
+    else {
+        return true;
+    };
+    let paid = words[verb + pay + 1..].join(" ");
+    !(paid.bytes().any(|b| b.is_ascii_digit()) || says_a_number(&paid))
+}
+
+const BUY_VERBS: [&str; 6] = ["купи", "купить", "покупай", "прикупи", "buy", "purchase"];
+const PAY_WITH: [&str; 4] = ["на", "за", "for", "with"];
+
+/// Stems of Russian and English words that name a quantity. Generous on purpose: a false
+/// "yes" only skips this check, while a false "no" would refuse a real command.
+const NUMBER_STEMS: [&str; 38] = [
+    "ноль",
+    "нул",
+    "один",
+    "одн",
+    "два",
+    "две",
+    "двух",
+    "три",
+    "трёх",
+    "трех",
+    "четыр",
+    "пят",
+    "шест",
+    "сем",
+    "восем",
+    "девят",
+    "десят",
+    "двадцат",
+    "тридцат",
+    "сорок",
+    "девяност",
+    "сто",
+    "сот",
+    "двест",
+    "тысяч",
+    "полтор",
+    "пол",
+    "половин",
+    "полтинник",
+    "цент",
+    "one",
+    "two",
+    "three",
+    "five",
+    "ten",
+    "hundred",
+    "half",
+    "cent",
+];
+
+/// Singular units that mean one on their own ("поменяй доллар на эфир").
+const ONE_UNIT: [&str; 4] = ["доллар", "бакс", "dollar", "buck"];
+
+fn says_a_number(transcript: &str) -> bool {
+    transcript
+        .split(|c: char| !c.is_alphabetic())
+        .map(str::to_lowercase)
+        .any(|word| {
+            ONE_UNIT.contains(&word.as_str())
+                || NUMBER_STEMS.iter().any(|stem| word.starts_with(stem))
+        })
+}
+
 fn invalid(reason: &'static str) -> Error {
     Error::IntentInvalid { reason }
+}
+
+#[cfg(test)]
+mod amount_check_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+    use super::{amount_agrees_with_transcript, Intent};
+
+    fn swap(amount: &str) -> Intent {
+        Intent::from_model_json(&format!(
+            r#"{{"action":"swap","token_in":"USDC","token_out":"ETH","amount_in":"{amount}"}}"#
+        ))
+        .expect("valid")
+    }
+
+    fn transfer_eth(amount: &str) -> Intent {
+        Intent::from_model_json(&format!(
+            r#"{{"action":"transfer","recipient":"Vitalik","token":"ETH","amount":"{amount}"}}"#
+        ))
+        .expect("valid")
+    }
+
+    #[test]
+    fn a_lost_leading_zero_is_caught() {
+        assert!(!amount_agrees_with_transcript(
+            &swap("1"),
+            "Свапни 0.1 доллара на эфир."
+        ));
+        assert!(!amount_agrees_with_transcript(
+            &transfer_eth("1"),
+            "Переведи Виталику 0,01 эфира"
+        ));
+    }
+
+    #[test]
+    fn the_same_amount_in_any_spelling_passes() {
+        assert!(amount_agrees_with_transcript(
+            &swap("0.1"),
+            "Свапни 0.1 доллара на эфир."
+        ));
+        assert!(amount_agrees_with_transcript(
+            &swap("0.1"),
+            "свапни 0,10 доллара"
+        ));
+        assert!(amount_agrees_with_transcript(
+            &swap("10"),
+            "Обменяй 10 долларов на эфир."
+        ));
+        assert!(amount_agrees_with_transcript(
+            &transfer_eth("0.05"),
+            "Отправь Vitalik2 0.05 эфира"
+        ));
+    }
+
+    #[test]
+    fn nothing_to_compare_is_accepted() {
+        // Number words or a bare singular unit: the transcript has no digits.
+        assert!(amount_agrees_with_transcript(
+            &swap("1"),
+            "поменяй доллар на эфир"
+        ));
+        assert!(amount_agrees_with_transcript(
+            &swap("1.5"),
+            "обменяй полтора доллара"
+        ));
+        assert!(amount_agrees_with_transcript(
+            &Intent::Balance,
+            "покажи баланс 2"
+        ));
+        assert!(amount_agrees_with_transcript(
+            &swap("10"),
+            "обменяй десятку на эфир"
+        ));
+        // Cents, and dollars with cents.
+        assert!(amount_agrees_with_transcript(
+            &swap("0.5"),
+            "переведи Виталику 50 центов"
+        ));
+        assert!(amount_agrees_with_transcript(
+            &swap("0.1"),
+            "Свапни 0 долларов 10 центов на эфир"
+        ));
+        assert!(amount_agrees_with_transcript(
+            &swap("1.25"),
+            "1 доллар 25 центов"
+        ));
+        assert!(!amount_agrees_with_transcript(
+            &swap("50"),
+            "переведи 50 центов"
+        ));
+    }
+
+    #[test]
+    fn buying_without_saying_what_to_pay_is_incomplete() {
+        use super::buy_without_payment;
+        assert!(buy_without_payment("Купи 0.01 эфира."));
+        assert!(buy_without_payment("купи 0,01 эфира на доллары"));
+        assert!(buy_without_payment("buy 0.01 ETH"));
+        assert!(!buy_without_payment("Купи эфир на 5 долларов"));
+        assert!(!buy_without_payment("купи долларов на 0.01 эфира"));
+        assert!(!buy_without_payment("купи эфира на десять долларов"));
+        assert!(!buy_without_payment("купи эфир на доллар"));
+        assert!(!buy_without_payment("Свапни 1 доллар на эфир"));
+        assert!(!buy_without_payment("Продай 0.01 эфира"));
+    }
+
+    #[test]
+    fn an_amount_with_no_number_in_the_speech_is_refused() {
+        let eth = Intent::from_model_json(
+            r#"{"action":"swap","token_in":"ETH","token_out":"USDC","amount_in":"1"}"#,
+        )
+        .expect("valid");
+        assert!(!amount_agrees_with_transcript(
+            &eth,
+            "Обменяй эфир на доллары."
+        ));
+        assert!(!amount_agrees_with_transcript(
+            &transfer_eth("1"),
+            "Переведи Виталику эфир"
+        ));
+    }
 }
 
 #[cfg(test)]

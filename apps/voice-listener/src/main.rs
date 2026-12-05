@@ -35,7 +35,7 @@ use tracing::{error, info, warn};
 
 use uropay_core::{Error, Result};
 use uropay_voice::frame::{write_frame, Frame};
-use uropay_voice::ipc::{parse_control, Control};
+use uropay_voice::ipc::{event, parse_control, Control};
 use uropay_voice::{DoneReason, Recorder, RecorderConfig, Step, FRAME_MS};
 
 /// Command line of the listener. Kept tiny: stdin is the real interface.
@@ -89,7 +89,7 @@ fn run(args: &Args) -> Result<u8> {
             })?
             .filter_map(|device| device.name().ok())
             .collect();
-        emit(&json!({"event": "devices", "names": devices}));
+        emit(&json!({"event": event::DEVICES, "names": devices}));
         return Ok(0);
     }
 
@@ -167,7 +167,7 @@ fn run_wake(
 ) -> Result<u8> {
     let (control_tx, control_rx) = mpsc::channel::<Control>();
     let model = wake::load(model)?;
-    emit(&json!({"event": "armed", "mode": "wake", "sample_rate": sample_rate}));
+    emit(&json!({"event": event::ARMED, "mode": "wake", "sample_rate": sample_rate}));
     spawn_stdin(control_tx);
     source.play().map_err(|_| Error::VoiceUnavailable {
         reason: "cannot start the input stream",
@@ -199,7 +199,7 @@ fn record_one(
 ) -> Result<u8> {
     let mut recorder = Recorder::new(RecorderConfig::default(), FRAME_MS);
     let mut buffered: Vec<i16> = Vec::with_capacity(frame_len * 2);
-    emit(&json!({"event": "recording"}));
+    emit(&json!({"event": event::RECORDING}));
 
     let step = loop {
         match control_rx.try_recv() {
@@ -227,11 +227,11 @@ fn record_one(
             let frame: Vec<i16> = buffered.drain(..frame_len).collect();
             let step = recorder.push(&frame);
             match step {
-                Step::SpeechStarted => emit(&json!({"event": "speech"})),
-                Step::Silence => emit(&json!({"event": "silence"})),
-                Step::MaxDuration => emit(&json!({"event": "truncated"})),
-                Step::Cancelled => emit(&json!({"event": "cancelled"})),
-                Step::NoSpeech => emit(&json!({"event": "timeout"})),
+                Step::SpeechStarted => emit(&json!({"event": event::SPEECH})),
+                Step::Silence => emit(&json!({"event": event::SILENCE})),
+                Step::MaxDuration => emit(&json!({"event": event::TRUNCATED})),
+                Step::Cancelled => emit(&json!({"event": event::CANCELLED})),
+                Step::NoSpeech => emit(&json!({"event": event::TIMEOUT})),
                 Step::Listening | Step::Speaking => {}
             }
             if step.is_done() {
@@ -246,11 +246,11 @@ fn record_one(
     source.pause();
     match step {
         Step::NoSpeech => {
-            emit(&json!({"event": "done", "reason": "no_speech", "decision": "none"}));
+            emit(&json!({"event": event::DONE, "reason": "no_speech", "decision": "none"}));
             Ok(3)
         }
         Step::Cancelled => {
-            emit(&json!({"event": "done", "reason": "cancelled", "decision": "none"}));
+            emit(&json!({"event": event::DONE, "reason": "cancelled", "decision": "none"}));
             Ok(3)
         }
         Step::Silence | Step::MaxDuration => {
@@ -427,7 +427,9 @@ fn stream_error(error: cpal::StreamError) {
     // The microphone may be unplugged mid-command: say so, then stop; the app restarts the
     // listener with a bounded retry (stage 7.2) instead of this process looping forever.
     error!(%error, "input stream error; the device may have been disconnected");
-    emit(&json!({"event": "error", "kind": "system", "message": "the microphone stream stopped"}));
+    emit(
+        &json!({"event": event::ERROR, "kind": "system", "message": "the microphone stream stopped"}),
+    );
 }
 
 fn downmix_f32(data: &[f32], channels: usize) -> Vec<i16> {

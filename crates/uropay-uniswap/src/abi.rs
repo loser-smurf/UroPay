@@ -143,12 +143,6 @@ pub fn unwrap_weth9(amount_min: U256, recipient: Address) -> Vec<u8> {
     data
 }
 
-/// Calldata for `refundETH()`.
-#[must_use]
-pub fn refund_eth() -> Vec<u8> {
-    selector("refundETH()").to_vec()
-}
-
 /// Calldata for ERC-20 `approve(address,uint256)`.
 #[must_use]
 pub fn approve(spender: Address, amount: U256) -> Vec<u8> {
@@ -236,8 +230,7 @@ mod tests {
 
     use super::{
         allowance, approve, decode_quote, decode_u256, exact_input_single, multicall_with_deadline,
-        quote_exact_input_single, refund_eth, selector, unwrap_weth9, word_address, word_u256,
-        QuoteReturn,
+        quote_exact_input_single, selector, unwrap_weth9, word_address, word_u256, QuoteReturn,
     };
     use uropay_core::Error;
 
@@ -375,11 +368,6 @@ mod tests {
         assert_eq!(&data[..4], &selector("allowance(address,address)"));
         assert_eq!(&data[4..36], &word_address(address()));
         assert_eq!(&data[36..68], &word_address(Address::ZERO));
-    }
-
-    #[test]
-    fn refund_eth_is_the_bare_selector() {
-        assert_eq!(refund_eth(), vec![0x12, 0x21, 0x0e, 0x8a]);
     }
 
     #[test]

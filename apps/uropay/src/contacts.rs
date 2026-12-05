@@ -1,7 +1,7 @@
 //! `uropay contacts`: the local address book and the optional macOS import.
 //!
-//! Actions are explicit and exactly one per invocation: `--add`, `--edit`, `--rename`,
-//! `--remove`, `--list`, `--import-macos`. A duplicate name is refused instead of
+//! Actions are explicit and at most one per invocation: `--add`, `--edit`, `--rename`,
+//! `--remove`, `--list`, `--import-macos`; without one the book is listed. A duplicate name is refused instead of
 //! shadowing an older entry. The macOS import is opt-in, keeps only names and Ethereum
 //! addresses, and never overwrites a local contact.
 
@@ -23,7 +23,7 @@ fn say(config: &Config, en: &str, ru: &str) {
 ///
 /// # Errors
 ///
-/// [`Error::ConfirmationRequired`] when no action or more than one action was asked for,
+/// [`Error::SettingInvalid`] when more than one action was asked for (none lists the book),
 /// [`Error::ContactsInvalid`] for an unusable entry, and the read/write errors of [`Book`].
 pub fn run(config: &Config, args: &ContactsArgs) -> Result<()> {
     let data_dir = config::default_data_dir()?;
@@ -40,11 +40,15 @@ pub fn run(config: &Config, args: &ContactsArgs) -> Result<()> {
     .into_iter()
     .filter(|chosen| *chosen)
     .count();
-    if actions != 1 {
-        return Err(Error::ConfirmationRequired);
+    if actions > 1 {
+        return Err(Error::SettingInvalid {
+            reason:
+                "choose one action: --add, --edit, --rename, --remove, --list or --import-macos",
+        });
     }
 
-    if args.list {
+    // No action prints the book: the harmless, expected default.
+    if args.list || actions == 0 {
         let book = Book::load(&path)?;
         for contact in book.contacts() {
             println!("{}\t{}", contact.name, contact.address);
@@ -162,24 +166,17 @@ mod tests {
     }
 
     #[test]
-    fn no_action_is_a_confirmation_error() {
-        assert_eq!(
-            run(&config(), &no_action()).unwrap_err().kind(),
-            ErrorKind::Security
-        );
-    }
-
-    #[test]
     fn two_actions_are_refused_instead_of_guessed() {
         let args = ContactsArgs {
             list: true,
             remove: Some("Мария".to_owned()),
             ..no_action()
         };
-        assert_eq!(
-            run(&config(), &args).unwrap_err().kind(),
-            ErrorKind::Security
-        );
+        // Refused before the book is touched: nothing is read or written.
+        assert!(matches!(
+            run(&config(), &args),
+            Err(Error::SettingInvalid { .. })
+        ));
     }
 
     #[test]

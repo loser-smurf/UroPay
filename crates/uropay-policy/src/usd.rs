@@ -15,9 +15,6 @@ use alloy_primitives::U256;
 
 use uropay_core::{Error, Result, Token, TokenAmount, UsdCents};
 
-/// Cents in one USDC.
-pub const USDC_CENTS_PER_TOKEN: u64 = 100;
-
 /// USDC base units (6 decimals) in one cent.
 const USDC_BASE_UNITS_PER_CENT: u64 = 10_000;
 

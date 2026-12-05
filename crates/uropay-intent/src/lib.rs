@@ -23,7 +23,10 @@ pub use gemini::{
     Client, Transcript, Understood, DEFAULT_MODEL, MAX_AUDIO_BYTES, MAX_PROMPT_CONTACTS,
     MAX_TRANSCRIPT_CHARS,
 };
-pub use intent::{Intent, RecipientRef, SwapIntent, TransferIntent};
+pub use intent::{
+    amount_agrees_with_transcript, buy_without_payment, Intent, RecipientRef, SwapIntent,
+    TransferIntent,
+};
 
 #[cfg(test)]
 mod tests {

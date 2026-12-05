@@ -28,7 +28,7 @@
 Купи эфира на десять долларов	swap 10 USDC -> ETH
 Продай пять долларов за эфир	swap 5 USDC -> ETH
 Купи долларов на ноль целых одну сотую эфира	swap 0.01 ETH -> USDC
-Обменяй эфир на доллары	incomplete amount
+Обменяй эфир на доллары	incomplete amount|refused amount
 Переведи десять долларов вот этому человеку	incomplete recipient
 Покажи мой портфель	balance
 Сколько у меня эфира	balance
@@ -36,3 +36,6 @@
 Свапни один доллар на эфир	swap 1 USDC -> ETH
 Купи ноль целых одну сотую эфира	incomplete amount
 Свапни десять баксов в эфир	swap 10 USDC -> ETH
+Свапни ноль целых одну десятую доллара на эфир	swap 0.1 USDC -> ETH
+Переведи Виталику пятьдесят центов	transfer 0.5 USDC -> Vitalik
+Свапни 0,1 доллара на эфир	swap 0.1 USDC -> ETH

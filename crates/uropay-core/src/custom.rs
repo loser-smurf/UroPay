@@ -105,12 +105,6 @@ impl CustomToken {
             added_unix,
         })
     }
-
-    /// The token's decimals as a `u8`.
-    #[must_use]
-    pub const fn decimals_u8(&self) -> u8 {
-        self.decimals
-    }
 }
 
 fn builtin_usdc() -> crate::Address {

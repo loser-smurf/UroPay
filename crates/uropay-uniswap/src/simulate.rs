@@ -19,7 +19,7 @@ use uropay_chain::ChainClient;
 use uropay_core::{Error, Result, SwapAction, TokenAmount};
 
 use crate::abi;
-use crate::plan::{Call, SwapPlan, SWAP_GAS_LIMIT};
+use crate::plan::{SwapPlan, SWAP_GAS_LIMIT};
 use crate::quote::Quote;
 
 /// What simulation could establish.
@@ -72,6 +72,20 @@ pub async fn simulate(client: &ChainClient, plan: &SwapPlan) -> Result<Simulatio
     Ok(Simulation::Ready { gas_estimate })
 }
 
+/// Most gas a swap may be given, whatever the estimate.
+pub const SWAP_GAS_CEILING: u64 = 600_000;
+
+/// An estimate plus a quarter, at most [`SWAP_GAS_CEILING`].
+#[must_use]
+pub const fn with_margin(estimate: u64) -> u64 {
+    let padded = estimate.saturating_add(estimate / 4);
+    if padded > SWAP_GAS_CEILING {
+        SWAP_GAS_CEILING
+    } else {
+        padded
+    }
+}
+
 /// Gas ceiling for the swap, or [`SWAP_GAS_LIMIT`] when it cannot be estimated yet.
 ///
 /// An ERC-20 input without allowance makes the node reject `eth_estimateGas`, because the
@@ -99,14 +113,22 @@ pub async fn gas_limit(
         .eth_estimate_gas(sender, call.to(), call.value(), call.data())
         .await
     {
-        Ok(gas) => Ok(gas),
+        // The estimate is for the state right now; the swap lands a block or two later and
+        // may cross another tick. A quarter on top, never above the hard ceiling.
+        Ok(gas) => Ok(with_margin(gas)),
         Err(Error::RpcRejected { .. }) if !action.token_in.is_native() => Ok(SWAP_GAS_LIMIT),
         Err(error) => Err(error),
     }
 }
 
-/// The call the swap would send, for tests and for display.
-#[must_use]
-pub fn plan_call(plan: &SwapPlan) -> &Call {
-    plan.call()
+#[cfg(test)]
+mod tests {
+    use super::{with_margin, SWAP_GAS_CEILING};
+
+    #[test]
+    fn the_swap_gas_has_a_margin_and_a_ceiling() {
+        // Sepolia USDC → ETH through the 0.01 % pool: 293 452 estimated.
+        assert_eq!(with_margin(293_452), 366_815);
+        assert_eq!(with_margin(u64::MAX), SWAP_GAS_CEILING);
+    }
 }

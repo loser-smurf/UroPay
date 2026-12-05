@@ -143,20 +143,6 @@ impl WalletKey {
         let hash = keccak256(&encoded.as_bytes()[1..]);
         Ok(Address::from_slice(&hash[12..]))
     }
-
-    /// Checks that the key belongs to `expected`, the address stored on disk.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::AddressMismatch`] when the addresses differ. Neither address is included
-    /// in the message: the card on screen shows them, the log must not.
-    pub fn verify_address(&self, expected: Address) -> Result<()> {
-        if self.address()? == expected {
-            Ok(())
-        } else {
-            Err(Error::AddressMismatch)
-        }
-    }
 }
 
 impl fmt::Debug for WalletKey {
@@ -271,20 +257,6 @@ mod tests {
         // n - 1
         let max_valid = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140";
         assert!(WalletKey::parse(max_valid).is_ok());
-    }
-
-    #[test]
-    fn verifies_a_matching_address_and_refuses_a_foreign_one() {
-        let key = WalletKey::parse(&format!("{:0>64}", "1")).expect("valid");
-        let own = key.address().expect("address");
-
-        assert!(key.verify_address(own).is_ok());
-
-        let foreign = Address::from_slice(&[0x11; 20]);
-        assert!(matches!(
-            key.verify_address(foreign),
-            Err(Error::AddressMismatch)
-        ));
     }
 
     #[test]

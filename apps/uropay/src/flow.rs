@@ -42,8 +42,8 @@ use uropay_signer::macos::MacKeychain;
 use uropay_signer::{wallet, SignedTx, StateFile, UnsignedTx};
 use uropay_uniswap::abi;
 use uropay_uniswap::{
-    gas_limit as swap_gas_limit, min_amount_out, plan_swap, quote_exact_input_single, simulate,
-    Quote, Simulation, SwapPlan, SwapSnapshot, FEE_TIER,
+    best_quote, gas_limit as swap_gas_limit, min_amount_out, plan_swap, quote_exact_input_single,
+    simulate, Quote, Simulation, SwapPlan, SwapSnapshot,
 };
 
 /// Word the user has to type to authorize an operation.
@@ -52,8 +52,52 @@ pub const CONFIRM_WORD: &str = "yes";
 /// Swap lifetime the user authorizes: five minutes.
 pub const SWAP_LIFETIME_SECS: u64 = 300;
 
-/// Gas ceiling for the exact approve.
-pub const APPROVE_GAS_LIMIT: u64 = 60_000;
+/// Most gas an exact approve may be given. Sepolia USDC (a proxy) measured 140 018 for an
+/// approve from a zero allowance; the old fixed 60 000 ran out of gas and reverted.
+pub const APPROVE_GAS_CEILING: u64 = 300_000;
+
+/// Gas for the exact approve: the node's estimate plus a quarter, never above
+/// [`APPROVE_GAS_CEILING`]. When the node cannot estimate, the ceiling: the user sees the
+/// fee cap on the card either way, and unused gas is not charged.
+async fn approve_gas(network: &ChainClient, sender: Address, plan: &SwapPlan) -> u64 {
+    let Some(approve) = plan.approve() else {
+        return 0;
+    };
+    network
+        .eth_estimate_gas(sender, approve.to(), approve.value(), approve.data())
+        .await
+        .map_or(APPROVE_GAS_CEILING, |estimate| {
+            approve_gas_with_margin(estimate)
+        })
+}
+
+const fn approve_gas_with_margin(estimate: u64) -> u64 {
+    let padded = estimate.saturating_add(estimate / 4);
+    if padded > APPROVE_GAS_CEILING {
+        APPROVE_GAS_CEILING
+    } else {
+        padded
+    }
+}
+
+/// The node's gas estimate for a token transfer, for the plan (`None` for ETH, which is
+/// always 21 000). A failed estimate gives the ceiling rather than the floor: a transfer to
+/// a fresh holder can cost more than twice the floor, and unused gas is not charged.
+pub(crate) async fn token_transfer_gas(
+    network: &ChainClient,
+    sender: Address,
+    recipient: Recipient,
+    amount: TokenAmount,
+) -> Option<u64> {
+    let token = contracts::token_address(amount.token())?;
+    let calldata = uropay_core::plan::transfer_calldata(recipient, amount.base_units());
+    Some(
+        network
+            .eth_estimate_gas(sender, token, U256::ZERO, &calldata)
+            .await
+            .unwrap_or(uropay_core::plan::ERC20_TRANSFER_GAS_CEILING),
+    )
+}
 
 /// How long to wait for a receipt before calling the status unknown.
 const RECEIPT_ATTEMPTS: u32 = 30;
@@ -193,8 +237,7 @@ async fn usd_value(network: &ChainClient, token: Token, amount: TokenAmount) -> 
     if token == Token::Usdc {
         usdc_cents(amount)
     } else {
-        let quote =
-            quote_exact_input_single(network, Token::Eth, Token::Usdc, amount, FEE_TIER).await?;
+        let quote = best_quote(network, Token::Eth, Token::Usdc, amount).await?;
         eth_cents(amount, quote.amount_out())
     }
 }
@@ -354,7 +397,12 @@ pub async fn send_transfer_confirmed_by(
         }
     };
 
-    let (holdings, fees) = tokio::try_join!(network.holdings(sender), network.fees())?;
+    let (holdings, fees, token_gas_estimate) = tokio::join!(
+        network.holdings(sender),
+        network.fees(),
+        token_transfer_gas(&network, sender, recipient, amount)
+    );
+    let (holdings, fees) = (holdings?, fees?);
     let now = now_unix();
 
     let snapshot = ChainSnapshot {
@@ -365,6 +413,7 @@ pub async fn send_transfer_confirmed_by(
         max_fee_per_gas: fees.max_fee_per_gas,
         max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
         now_unix: now,
+        token_gas_estimate,
     };
     let plan = plan_transfer(
         TransferAction {
@@ -570,8 +619,7 @@ pub async fn send_swap_confirmed_by(
     let sender = state.address()?;
     let network = ChainClient::connect(rpc_url(config)?).await?;
 
-    let quote =
-        quote_exact_input_single(&network, token_in, token_out, amount_in, FEE_TIER).await?;
+    let quote = best_quote(&network, token_in, token_out, amount_in).await?;
     let now = now_unix();
     let action = SwapAction {
         token_in,
@@ -597,15 +645,28 @@ pub async fn send_swap_confirmed_by(
         limits: config.swap_limits,
     };
     let plan = plan_swap(action, sender, sender, &snapshot, &quote)?;
-    let usd = usd_value(&network, token_in, amount_in).await?;
+    // The approve is sent only when the allowance is short: an allowance left by an earlier
+    // approve (whose swap did not go through) is enough, and a second approve costs gas.
+    let (usd, simulation) = tokio::try_join!(
+        usd_value(&network, token_in, amount_in),
+        simulate(&network, &plan)
+    )?;
+    let needs_approve = matches!(simulation, Simulation::ApproveRequired { .. });
+    let approve_gas = if needs_approve {
+        approve_gas(&network, sender, &plan).await
+    } else {
+        0
+    };
 
     // Swaps have their own limits and their own daily count.
     let limits = LimitsStore::at(data_dir.join(SWAP_LIMITS_FILE));
     let policy = Policy::new(config.swap_limits);
-    policy.evaluate(&swap_facts(&plan, &holdings, usd), limits.load(now)?)?;
+    policy.evaluate(
+        &swap_facts(&plan, &holdings, usd, approve_gas),
+        limits.load(now)?,
+    )?;
 
-    let simulation = simulate(&network, &plan).await?;
-    let mut card = swap_card(&plan, &quote, usd, &simulation, config.locale);
+    let mut card = swap_card(&plan, &quote, usd, &simulation, approve_gas, config.locale);
     card.push(crate::i18n::labels(config.locale).checks_passed.to_owned());
     confirm.confirm(&card, config.locale)?;
 
@@ -622,7 +683,20 @@ pub async fn send_swap_confirmed_by(
     )
     .await?;
     recheck_swap(&network, &plan, &fresh).await?;
-    policy.evaluate(&swap_facts(&plan, &fresh, usd), limits.load(now_unix())?)?;
+    if !needs_approve
+        && plan.approve().is_some()
+        && matches!(
+            simulate(&network, &plan).await?,
+            Simulation::ApproveRequired { .. }
+        )
+    {
+        // The allowance the card relied on is gone: re-plan rather than revert on chain.
+        return Err(Error::BalanceChanged);
+    }
+    policy.evaluate(
+        &swap_facts(&plan, &fresh, usd, approve_gas),
+        limits.load(now_unix())?,
+    )?;
 
     let journal = Journal::at(data_dir.join(JOURNAL_FILE));
     let approve_id = plan.id().child(0);
@@ -633,14 +707,19 @@ pub async fn send_swap_confirmed_by(
 
     limits.reserve(now_unix(), usd, config.swap_limits.daily)?;
 
-    journal.upsert(record(approve_id, Kind::Swap, plan.nonce(), now))?;
-    journal.upsert(record(swap_id, Kind::Swap, plan.nonce(), now))?;
+    let swap_nonce = plan.nonce() + u64::from(needs_approve);
+    if needs_approve {
+        journal.upsert(record(approve_id, Kind::Swap, plan.nonce(), now))?;
+    }
+    journal.upsert(record(swap_id, Kind::Swap, swap_nonce, now))?;
 
     let key = match wallet::load(&MacKeychain::new(), &state) {
         Ok(key) => key,
         Err(error) => {
             limits.release(now_unix(), usd)?;
-            journal.mark(approve_id, OperationStatus::Failed, None, now_unix())?;
+            if needs_approve {
+                journal.mark(approve_id, OperationStatus::Failed, None, now_unix())?;
+            }
             journal.mark(swap_id, OperationStatus::Failed, None, now_unix())?;
             return Err(error);
         }
@@ -648,26 +727,35 @@ pub async fn send_swap_confirmed_by(
 
     let mut nonce = plan.nonce();
 
-    if let Some(approve) = plan.approve() {
+    if let Some(approve) = plan.approve().filter(|_| needs_approve) {
         let tx = UnsignedTx::new(
             plan.chain().get(),
             nonce,
             plan.max_priority_fee_per_gas(),
             plan.max_fee_per_gas(),
-            APPROVE_GAS_LIMIT,
+            approve_gas,
             approve.to(),
             approve.value(),
             approve.data().to_vec(),
         );
         let signed = key.sign_eip1559(&tx)?;
 
-        match broadcast(&network, &journal, &limits, approve_id, &signed, usd).await {
+        // The approve moves no value: the limit is settled by the swap alone, so the approve
+        // leg commits and releases nothing (it used to commit the swap's reserve, and the
+        // swap's own receipt then failed with "released more than was reserved").
+        let no_value = UsdCents::from_cents(0);
+        match broadcast(&network, &journal, &limits, approve_id, &signed, no_value).await {
             Ok(Outcome::Confirmed { .. }) => nonce += 1,
             Ok(Outcome::Pending { hash }) => {
+                // The swap is not sent on top of an approve that has not landed.
+                limits.release(now_unix(), usd)?;
+                journal.mark(swap_id, OperationStatus::Failed, None, now_unix())?;
                 return Ok(Outcome::Pending { hash });
             }
             Err(error) => {
                 // Do not swap on top of a failed approve; show what is left.
+                limits.release(now_unix(), usd)?;
+                journal.mark(swap_id, OperationStatus::Failed, None, now_unix())?;
                 report_partial_approve(&network, sender, token_in).await;
                 return Err(error);
             }
@@ -710,13 +798,18 @@ async fn report_partial_approve(network: &ChainClient, sender: Address, token: T
     println!("Partial result: the approve did not succeed; allowance could not be read.");
 }
 
-fn swap_facts(plan: &SwapPlan, holdings: &Holdings, usd: UsdCents) -> PolicyFacts {
+fn swap_facts(
+    plan: &SwapPlan,
+    holdings: &Holdings,
+    usd: UsdCents,
+    approve_gas: u64,
+) -> PolicyFacts {
     let mut call_targets = vec![plan.router()];
     let mut fee_ceiling = plan.fee_ceiling();
 
-    if plan.approve().is_some() {
+    if approve_gas > 0 {
         call_targets.push(contracts::USDC);
-        fee_ceiling += U256::from(APPROVE_GAS_LIMIT) * plan.max_fee_per_gas();
+        fee_ceiling += U256::from(approve_gas) * plan.max_fee_per_gas();
     }
 
     PolicyFacts {
@@ -739,9 +832,17 @@ fn swap_card(
     quote: &Quote,
     usd: UsdCents,
     simulation: &Simulation,
+    approve_gas: u64,
     locale: uropay_core::Locale,
 ) -> Vec<String> {
     let labels = crate::i18n::labels(locale);
+    // The approve is a separate transaction with its own gas: the cap covers both.
+    let fee_cap = plan.fee_ceiling() + U256::from(approve_gas) * plan.max_fee_per_gas();
+    let gas = if approve_gas > 0 {
+        format!("gas limit {} + approve {approve_gas}", plan.gas_limit())
+    } else {
+        format!("gas limit {}", plan.gas_limit())
+    };
     let mut lines = vec![
         labels.operation_swap.to_owned(),
         format!("{}{}", labels.from, plan.sender()),
@@ -750,10 +851,9 @@ fn swap_card(
         format!("{}{}", labels.minimum, plan.amount_out_min()),
         format!("{}{usd}", labels.value),
         format!(
-            "{}{} (gas limit {})",
+            "{}{} ({gas})",
             labels.fee_cap,
-            TokenAmount::from_base_units(Token::Eth, plan.fee_ceiling()),
-            plan.gas_limit()
+            TokenAmount::from_base_units(Token::Eth, fee_cap),
         ),
         format!(
             "{}{} (fee tier {})",
@@ -815,7 +915,7 @@ async fn recheck_swap(network: &ChainClient, plan: &SwapPlan, holdings: &Holding
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-    use super::{now_unix, APPROVE_GAS_LIMIT, SWAP_LIFETIME_SECS};
+    use super::{approve_gas_with_margin, now_unix, APPROVE_GAS_CEILING, SWAP_LIFETIME_SECS};
 
     #[test]
     fn the_clock_is_reasonable() {
@@ -840,8 +940,13 @@ mod tests {
     }
 
     #[test]
-    fn approve_ceiling_is_conservative_but_finite() {
-        assert_eq!(APPROVE_GAS_LIMIT, 60_000);
+    fn approve_gas_covers_the_measured_usdc_approve_but_stays_finite() {
+        // Sepolia USDC: 140 018 measured; the reverted approve had 60 000.
+        let gas = approve_gas_with_margin(140_018);
+        assert!(gas > 140_018 && gas <= APPROVE_GAS_CEILING, "{gas}");
+        assert_eq!(gas, 175_022);
+        assert_eq!(approve_gas_with_margin(u64::MAX), APPROVE_GAS_CEILING);
+        assert_eq!(approve_gas_with_margin(1_000_000), APPROVE_GAS_CEILING);
     }
 
     use std::io::{Read as _, Write as _};

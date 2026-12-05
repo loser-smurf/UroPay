@@ -463,6 +463,18 @@ pub enum Error {
     )]
     SpokenAddressRejected,
 
+    /// The amount understood differs from the number in the transcript of the same audio.
+    #[error("the amount was heard differently in two readings; repeat the command")]
+    AmountMismatch {
+        /// The amount that was understood, for the message.
+        understood: String,
+    },
+
+    /// A transfer or a swap whose amount could not be checked against what was said,
+    /// because the transcript of the same audio did not come back.
+    #[error("the amount could not be checked against what was said; repeat the command")]
+    AmountUnverified,
+
     /// No contact with that name exists locally.
     #[error("no contact with that name in the local address book")]
     ContactNotFound,
@@ -794,6 +806,12 @@ impl Error {
             Self::SpokenAddressRejected => "адрес голосом не принимается: добавьте контакт \
                 или скажите ENS-имя, либо используйте `uropay send --to`"
                 .to_owned(),
+            Self::AmountMismatch { understood } => {
+                format!("сумма расслышана по-разному (понято {understood}); повторите команду")
+            }
+            Self::AmountUnverified => {
+                "сумму не удалось сверить со сказанным; повторите команду".to_owned()
+            }
             Self::ContactNotFound => "контакт с таким именем не найден".to_owned(),
             Self::ContactAmbiguous { count } => {
                 format!("имя совпадает с {count} контактами; выберите один")
@@ -915,6 +933,8 @@ impl Error {
             | Self::VoiceCancelled
             | Self::ContactNotFound
             | Self::SpokenAddressRejected
+            | Self::AmountMismatch { .. }
+            | Self::AmountUnverified
             | Self::ContactAmbiguous { .. }
             | Self::AudioTooLarge { .. }
             | Self::EnsNotFound
@@ -1060,6 +1080,10 @@ mod tests {
             Error::VoiceNoSpeech,
             Error::ContactNotFound,
             Error::SpokenAddressRejected,
+            Error::AmountMismatch {
+                understood: "1 USDC".to_owned(),
+            },
+            Error::AmountUnverified,
             Error::PlanReplayed,
         ];
         for error in cases {

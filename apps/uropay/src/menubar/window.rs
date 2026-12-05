@@ -4,7 +4,9 @@
 //!
 //! - **write** secrets into the Keychain through the library calls the CLI uses:
 //!   `wallet::import` for the wallet (USER_PRESENCE item, address check, `wallet.json`),
-//!   `KeychainStore::store` / `delete` for the Gemini key;
+//!   `wallet::replace` to change it (the current key is read with Touch ID, both addresses
+//!   must match what the user was shown), `gemini_key::store` (replaces) / `delete` for the
+//!   Gemini key;
 //! - **check** that items exist with `exists`, which reads no secret and raises no prompt;
 //! - **save** non-secret settings and the RPC URL with `Config::save` (validated, `0600`,
 //!   atomic) — the same as `uropay settings`.
@@ -33,7 +35,9 @@ use zeroize::{Zeroize, Zeroizing};
 use uropay_core::{config, Config, Error, Locale, UsdCents};
 use uropay_intent::{Book, Contact, Intent, Target};
 use uropay_signer::macos::MacKeychain;
-use uropay_signer::{mnemonic, wallet, Item, KeychainStore, StateFile, WalletKey};
+use uropay_signer::{
+    mnemonic, wallet, Item, KeychainStore, ReplaceConfirmation, StateFile, WalletKey,
+};
 
 use super::text::{labels, Labels};
 use super::usd;
@@ -80,6 +84,7 @@ enum WalletInput {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Job {
     ImportWallet,
+    ReplaceWallet,
     StoreGemini,
     DeleteGemini,
     Devices,
@@ -160,6 +165,10 @@ struct SettingsWindow {
     wallet_input: WalletInput,
     wallet_secret: Zeroizing<String>,
     derivation_path: String,
+    /// The replace form is open.
+    replacing: bool,
+    /// The new address shown to the user; the replacement must derive exactly this one.
+    replace_preview: Option<String>,
     gemini_secret: Zeroizing<String>,
     confirm_gemini_delete: bool,
     rpc_input: Zeroizing<String>,
@@ -230,6 +239,8 @@ impl SettingsWindow {
             wallet_input: WalletInput::PrivateKey,
             wallet_secret: Zeroizing::new(String::new()),
             derivation_path: mnemonic::ETH_DERIVATION_PATH.to_owned(),
+            replacing: false,
+            replace_preview: None,
             gemini_secret: Zeroizing::new(String::new()),
             confirm_gemini_delete: false,
             rpc_input: Zeroizing::new(String::new()),
@@ -412,6 +423,13 @@ impl SettingsWindow {
                     };
                     match job {
                         Job::ImportWallet => self.wallet_notice = notice,
+                        Job::ReplaceWallet => {
+                            if notice.as_ref().is_some_and(|notice| notice.ok) {
+                                self.replacing = false;
+                            }
+                            self.replace_preview = None;
+                            self.wallet_notice = notice;
+                        }
                         Job::StoreGemini | Job::DeleteGemini => self.gemini_notice = notice,
                         Job::Devices | Job::MicTest | Job::Recognize => self.voice_notice = notice,
                         Job::ImportContacts => {
@@ -493,16 +511,69 @@ impl SettingsWindow {
 
         self.start_job(ctx, Job::ImportWallet, move |_| {
             let imported = (|| -> Result<String, Error> {
-                let key = match input {
-                    WalletInput::PrivateKey => WalletKey::parse(&secret),
-                    WalletInput::Mnemonic => mnemonic::derive(&secret, &path),
-                }?;
+                let key = derive_key(input, &secret, &path)?;
                 drop(secret);
                 let state = StateFile::default_path()?;
                 let address = wallet::import(&MacKeychain::new(), &state, &key)?;
                 Ok(format!("{done}: {address}"))
             })();
             Msg::Text(imported.map_err(|error| error.localized(locale)))
+        });
+    }
+
+    /// Derives the key from the typed secret on this thread (no Keychain, no prompt) and
+    /// shows the address it belongs to. Nothing is stored.
+    fn preview_replacement(&mut self) {
+        let locale = self.locale();
+        match derive_key(
+            self.wallet_input,
+            &self.wallet_secret,
+            &self.derivation_path,
+        )
+        .and_then(|key| key.address())
+        {
+            Ok(address) => {
+                self.replace_preview = Some(address.to_string());
+                self.wallet_notice = None;
+            }
+            Err(error) => {
+                self.replace_preview = None;
+                self.wallet_notice = Notice::error(error.localized(locale));
+            }
+        }
+    }
+
+    /// Replaces the wallet: Touch ID for the current key, then the new key goes through
+    /// staging. The new key must derive the address the user was shown.
+    fn replace_wallet(&mut self, ctx: &egui::Context) {
+        let Some(shown) = self.replace_preview.take() else {
+            return;
+        };
+        let secret = Zeroizing::new(std::mem::take(&mut *self.wallet_secret));
+        forget_field(ctx, wallet_field());
+        let input = self.wallet_input;
+        let path = self.derivation_path.trim().to_owned();
+        let done = self.labels.wallet_replaced;
+        let locale = self.locale();
+
+        self.start_job(ctx, Job::ReplaceWallet, move |_| {
+            let replaced = (|| -> Result<String, Error> {
+                let key = derive_key(input, &secret, &path)?;
+                drop(secret);
+                let new_address = key.address()?;
+                if new_address.to_string() != shown {
+                    return Err(Error::ConfirmationRequired);
+                }
+                let state = StateFile::default_path()?;
+                let store = MacKeychain::new();
+                // A replacement that stopped halfway earlier is finished or cleaned first.
+                wallet::recover_staging(&store, &state)?;
+                let old_address = wallet::address(&state)?;
+                let confirmation = ReplaceConfirmation::new(old_address, new_address);
+                let address = wallet::replace(&store, &state, &key, confirmation)?;
+                Ok(format!("{done}: {address}"))
+            })();
+            Msg::Text(replaced.map_err(|error| error.localized(locale)))
         });
     }
 
@@ -645,9 +716,19 @@ impl SettingsWindow {
 
     fn wallet_ui(&mut self, ui: &mut egui::Ui) {
         let l = self.labels;
-        if self.status.has_wallet() {
+        let replacing = self.status.has_wallet();
+        if replacing {
             ui.label(l.wallet_present_note);
-        } else {
+            if !self.replacing
+                && ui
+                    .add_enabled(!self.busy(), egui::Button::new(l.replace_wallet))
+                    .clicked()
+            {
+                self.replacing = true;
+                self.replace_preview = None;
+            }
+        }
+        if !replacing || self.replacing {
             ui.horizontal(|ui| {
                 ui.selectable_value(
                     &mut self.wallet_input,
@@ -660,29 +741,66 @@ impl SettingsWindow {
                 WalletInput::PrivateKey => l.private_key_hint,
                 WalletInput::Mnemonic => l.mnemonic_hint,
             };
-            ui.add(
-                egui::TextEdit::singleline(&mut *self.wallet_secret)
-                    .id(wallet_field())
-                    .password(true)
-                    .hint_text(hint)
-                    .desired_width(f32::INFINITY),
-            );
+            let mut edited = ui
+                .add(
+                    egui::TextEdit::singleline(&mut *self.wallet_secret)
+                        .id(wallet_field())
+                        .password(true)
+                        .hint_text(hint)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed();
             if self.wallet_input == WalletInput::Mnemonic {
                 ui.horizontal(|ui| {
                     ui.label(l.derivation_path);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.derivation_path)
-                            .font(egui::TextStyle::Monospace),
-                    );
+                    edited |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.derivation_path)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .changed();
                 });
             }
-            let ready = !self.wallet_secret.trim().is_empty();
-            if ui.add_enabled(ready, egui::Button::new(l.import)).clicked() {
+            let ready = !self.wallet_secret.trim().is_empty() && !self.busy();
+            if replacing {
+                // Any edit after the preview invalidates it: the user confirms what they saw.
+                if edited {
+                    self.replace_preview = None;
+                }
+                if let Some(address) = &self.replace_preview {
+                    ui.horizontal(|ui| {
+                        ui.label(l.replace_new_address);
+                        ui.monospace(address);
+                    });
+                    ui.colored_label(ui.visuals().warn_fg_color, l.replace_note);
+                }
+                ui.horizontal(|ui| {
+                    if self.replace_preview.is_none() {
+                        if ui
+                            .add_enabled(ready, egui::Button::new(l.replace_check))
+                            .clicked()
+                        {
+                            self.preview_replacement();
+                        }
+                    } else if ui
+                        .add_enabled(ready, egui::Button::new(l.replace_confirm))
+                        .clicked()
+                    {
+                        self.replace_wallet(ui.ctx());
+                    }
+                    if ui.button(l.cancel).clicked() {
+                        self.replacing = false;
+                        self.replace_preview = None;
+                        self.wallet_secret.zeroize();
+                        forget_field(ui.ctx(), wallet_field());
+                    }
+                });
+            } else if ui.add_enabled(ready, egui::Button::new(l.import)).clicked() {
                 self.import_wallet(ui.ctx());
             }
             ui.weak(l.wallet_note);
         }
-        if self.running() == Some(Job::ImportWallet) {
+        if matches!(self.running(), Some(Job::ImportWallet | Job::ReplaceWallet)) {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(l.waiting_touch_id);
@@ -695,7 +813,29 @@ impl SettingsWindow {
         let l = self.labels;
         if self.status.gemini {
             ui.label(l.gemini_present_note);
-            ui.horizontal(|ui| {
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut *self.gemini_secret)
+                .id(gemini_field())
+                .password(true)
+                .hint_text(if self.status.gemini {
+                    l.gemini_replace_hint
+                } else {
+                    l.gemini_hint
+                })
+                .desired_width(f32::INFINITY),
+        );
+        let ready = !self.gemini_secret.trim().is_empty() && !self.busy();
+        ui.horizontal(|ui| {
+            let save = if self.status.gemini {
+                l.replace_key
+            } else {
+                l.save_to_keychain
+            };
+            if ui.add_enabled(ready, egui::Button::new(save)).clicked() {
+                self.store_gemini(ui.ctx());
+            }
+            if self.status.gemini {
                 if self.confirm_gemini_delete {
                     if ui.button(l.confirm_delete).clicked() {
                         self.delete_gemini(ui.ctx());
@@ -706,23 +846,8 @@ impl SettingsWindow {
                 } else if ui.button(l.delete).clicked() {
                     self.confirm_gemini_delete = true;
                 }
-            });
-        } else {
-            ui.add(
-                egui::TextEdit::singleline(&mut *self.gemini_secret)
-                    .id(gemini_field())
-                    .password(true)
-                    .hint_text(l.gemini_hint)
-                    .desired_width(f32::INFINITY),
-            );
-            let ready = !self.gemini_secret.trim().is_empty();
-            if ui
-                .add_enabled(ready, egui::Button::new(l.save_to_keychain))
-                .clicked()
-            {
-                self.store_gemini(ui.ctx());
             }
-        }
+        });
         notice_ui(ui, self.gemini_notice.as_ref());
     }
 
@@ -1116,6 +1241,18 @@ fn device_name_is_acceptable(name: &str) -> bool {
 }
 
 /// A Gemini key is one token of printable ASCII; anything else is a paste accident.
+/// The key the user typed: a hex private key or a phrase with a derivation path.
+fn derive_key(
+    input: WalletInput,
+    secret: &Zeroizing<String>,
+    path: &str,
+) -> Result<WalletKey, Error> {
+    match input {
+        WalletInput::PrivateKey => WalletKey::parse(secret),
+        WalletInput::Mnemonic => mnemonic::derive(secret, path.trim()),
+    }
+}
+
 fn gemini_key_is_plausible(key: &str) -> bool {
     let key = key.trim();
     !key.is_empty() && key.len() <= MAX_GEMINI_KEY_LEN && key.bytes().all(|b| b.is_ascii_graphic())
@@ -1189,6 +1326,34 @@ mod tests {
         assert_eq!(progress_label(l, Some("timeout")), l.no_speech_yet);
         assert_eq!(progress_label(l, Some(UNDERSTANDING)), l.understanding);
         assert_eq!(progress_label(l, Some("unknown")), l.starting_mic);
+    }
+
+    #[test]
+    fn the_replacement_preview_derives_the_address_of_the_typed_key() {
+        use super::{derive_key, WalletInput};
+        use zeroize::Zeroizing;
+
+        // Well-known public test vectors (Hardhat account 0 and its phrase).
+        let key = Zeroizing::new(
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".to_owned(),
+        );
+        let phrase = Zeroizing::new(
+            "test test test test test test test test test test test junk".to_owned(),
+        );
+        let expected = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+        let from_key = derive_key(WalletInput::PrivateKey, &key, "")
+            .and_then(|key| key.address())
+            .expect("key");
+        let from_phrase = derive_key(
+            WalletInput::Mnemonic,
+            &phrase,
+            uropay_signer::ETH_DERIVATION_PATH,
+        )
+        .and_then(|key| key.address())
+        .expect("phrase");
+        assert_eq!(from_key.to_string(), expected);
+        assert_eq!(from_phrase.to_string(), expected);
+        assert!(derive_key(WalletInput::PrivateKey, &Zeroizing::new("nope".into()), "").is_err());
     }
 
     #[test]

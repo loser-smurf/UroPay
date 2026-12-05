@@ -24,8 +24,6 @@ use uropay_core::{Error, Result};
 pub const SERVICE_WALLET: &str = "com.uropay.wallet";
 /// Service name for the Gemini API key item.
 pub const SERVICE_GEMINI: &str = "com.uropay.gemini";
-/// Service name for the RPC endpoint item, because a keyed endpoint is a secret too.
-pub const SERVICE_RPC: &str = "com.uropay.rpc";
 
 /// A secret to store: a service and an account name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,12 +51,6 @@ impl Item {
     pub const GEMINI_KEY: Self = Self {
         service: SERVICE_GEMINI,
         account: "api-key",
-    };
-
-    /// RPC endpoint, possibly with a key in the path (stage 2.4).
-    pub const RPC_ENDPOINT: Self = Self {
-        service: SERVICE_RPC,
-        account: "endpoint",
     };
 }
 
@@ -245,12 +237,7 @@ mod tests {
 
     #[test]
     fn item_names_are_stable_and_distinct() {
-        let all = [
-            Item::WALLET,
-            Item::WALLET_STAGING,
-            Item::GEMINI_KEY,
-            Item::RPC_ENDPOINT,
-        ];
+        let all = [Item::WALLET, Item::WALLET_STAGING, Item::GEMINI_KEY];
         for (index, left) in all.iter().enumerate() {
             for right in &all[index + 1..] {
                 assert_ne!(left, right, "two secrets share one item");

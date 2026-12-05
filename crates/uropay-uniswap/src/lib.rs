@@ -2,7 +2,8 @@
 //!
 //! What lives here and what does not:
 //!
-//! - quoting through QuoterV2 on one direct pool ([`quote_exact_input_single`]);
+//! - quoting through QuoterV2 on one direct pool ([`quote_exact_input_single`]), and the
+//!   best pool across every supported fee tier ([`best_quote`]);
 //! - `amountOutMinimum` from a quote and the slippage cap ([`min_amount_out`]);
 //! - calldata for SwapRouter02, including the exact approve and the deadline-bound
 //!   multicall ([`plan_swap`], [`swap_calldata`]);
@@ -15,6 +16,7 @@
 pub mod abi;
 pub mod plan;
 pub mod quote;
+pub mod route;
 pub mod simulate;
 
 pub use plan::{
@@ -24,4 +26,5 @@ pub use quote::{
     min_amount_out, pool_address, quote_exact_input_single, wrapped_address, Quote, FEE_TIER,
     SUPPORTED_FEE_TIERS,
 };
+pub use route::{best_quote, Route};
 pub use simulate::{gas_limit, simulate, Simulation};

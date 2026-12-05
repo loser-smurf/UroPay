@@ -607,19 +607,16 @@ mod tests {
 
     /// Network test: runs only explicitly.
     ///
-    /// `SEPOLIA_RPC_URL=https://… cargo test -p uropay-chain -- --ignored --nocapture`
+    /// `cargo test -p uropay-chain -- --ignored --nocapture`; `SEPOLIA_RPC_URL` overrides the
+    /// public default node.
     #[tokio::test]
     #[ignore = "трогает сеть; запускается только явно"]
     async fn reads_balances_and_nonce_from_sepolia() {
-        let endpoint = std::env::var("SEPOLIA_RPC_URL").expect("SEPOLIA_RPC_URL must be set");
+        let endpoint = std::env::var("SEPOLIA_RPC_URL")
+            .unwrap_or_else(|_| uropay_core::config::DEFAULT_RPC_URL.to_owned());
         let client = ChainClient::connect(&endpoint).await.expect("connect");
 
         assert_eq!(client.chain().get(), uropay_core::SEPOLIA_CHAIN_ID);
-
-        let owner: Address = "0xd8dA6BF26964aF9D7eFb8bE6B5C6B0b5d3f0e2b0F1c2D3e4F5a6B7c"
-            .parse()
-            .unwrap_or(Address::ZERO);
-        let _ = owner; // адрес-заглушка не используется: баланс читается для нулевого адреса
 
         let holdings = client.holdings(Address::ZERO).await.expect("read holdings");
         println!("holdings of the zero address: {holdings:?}");

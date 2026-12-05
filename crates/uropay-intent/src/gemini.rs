@@ -63,6 +63,7 @@ STEP 2. Fill the fields of that action only, never a field of another action.
 - transfer: action, recipient, token, amount. The token is the one being SENT: "два эфира" -> ETH, "десять долларов" -> USDC. An ENS name or an address after "на" is a recipient, so the command stays a transfer: "переведи 2 доллара на виталик точка eth" -> transfer to "vitalik.eth".
 - swap: action, token_in (given away), token_out (received), amount_in (amount of token_in); slippage_bps only if the speaker says a slippage.
   - "свапни 1 доллар на эфир" -> token_in USDC, token_out ETH, amount_in "1".
+  - "свапни 0.1 доллара на эфир" -> token_in USDC, token_out ETH, amount_in "0.1".
   - "обменяй 10 долларов на эфир" -> token_in USDC, token_out ETH, amount_in "10".
   - "продай 0.01 эфира" -> token_in ETH, token_out USDC, amount_in "0.01" (продай X: X is given away).
   - "купи эфир на 5 долларов" -> token_in USDC, token_out ETH, amount_in "5" (купи X на Y: Y is given away).
@@ -77,6 +78,7 @@ STEP 2. Fill the fields of that action only, never a field of another action.
 TOKENS. Dollars, bucks, "$", "доллар", "бакс", "USDC" (also heard as "юсдс", "ю эс ди си") mean USDC. "эфир", "эфириум", "ether", "ETH" mean ETH. Only ETH and USDC exist.
 
 AMOUNTS. A decimal string with a dot, digits only: "10", "1.5", "0.05".
+- Keep a fraction exactly as spoken, with its leading zero: "0.1 доллара", "ноль один доллара", "ноль запятая один доллара", "ноль целых одна десятая доллара" -> "0.1", NEVER "1". "доллара" (genitive) after a number belongs to that number and does not mean one dollar. Cents are hundredths of a dollar: "десять центов" = "0.1", "пятьдесят центов" = "0.5".
 - Number words to digits: "десять" = "10", "двадцать пять" = "25", "полтора" = "1.5", "пол доллара" = "0.5", "три с половиной" = "3.5", "ноль целых одна сотая" = "0.01", "ноль целых одна тысячная" = "0.001", "ноль ноль пять" = "0.05", "пять сотых" = "0.05".
 - A singular unit with no number is one: "доллар" = "1", "отправь Виталику доллар" -> "1". Counting nouns: "пятёрка" = "5", "десятка"/"десятку" = "10", "сотка"/"сотню" = "100", "полтинник" = "50".
 - "эфир", "эфира", "доллары", "долларов" without a number are NOT amounts, only token names. Only the singular "доллар" / "бакс" alone means one.
@@ -105,7 +107,10 @@ const TRANSCRIBE_CONTEXT: &str = " Context: the speaker gives a short command to
 wallet, usually in Russian, such as \"переведи Виталику 10 долларов\", \"отправь Маше 0.05 \
 эфира\", \"обменяй 10 USDC на эфир\" or \"покажи баланс\". Expect the words переведи, отправь, \
 скинь, обменяй, поменяй, свапни (from \"swap\", not \"купи\"), свап, конвертируй, купи, продай, \
-баланс, доллар, бакс, эфир, USDC, ETH and numbers; write numbers as digits.";
+баланс, доллар, бакс, эфир, USDC, ETH and numbers; write numbers as digits. Keep every \
+number with its decimal places exactly as spoken (\"ноль целых одна сотая\" is 0.01, \
+\"ноль целых одна десятая\" is 0.1) and keep singular and plural as spoken (\"доллар\" is not \
+\"доллары\").";
 
 /// Added to the transcription prompt when contact names are sent along (ADR 0018).
 const TRANSCRIBE_CONTACTS: &str = " The user's contact names follow as a JSON array; when the \
@@ -224,13 +229,6 @@ impl Client {
             http,
             thinking_config: AtomicBool::new(true),
         })
-    }
-
-    /// Points the client at another endpoint. Only for tests and local probes.
-    #[must_use]
-    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
-        self.endpoint = endpoint.into();
-        self
     }
 
     /// The model name, for the card; never the key.
@@ -1204,6 +1202,7 @@ mod tests {
         );
         assert!(prompt.contains("продай X: X is given away"));
         assert!(prompt.contains("свапни"));
+        assert!(prompt.contains("NEVER \"1\""));
         assert!(prompt.contains("The token is the one being SENT"));
         assert!(prompt.contains("Two operations in one phrase"));
         assert!(prompt.contains("even when the contact list has a single name"));

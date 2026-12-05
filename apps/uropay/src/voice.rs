@@ -395,9 +395,28 @@ pub async fn understand(
     let key = crate::gemini_key::load()?;
     let client = uropay_intent::Client::new(key, model)?;
     let names = intent::contact_names(contacts);
-    client
-        .understand_with_contacts(&wav, "audio/wav", &names)
-        .await
+    understand_checked(&client, &wav, "audio/wav", &names).await
+}
+
+/// Understands one command the way every voice path does: the transcript and the intent
+/// are asked in parallel from the same audio, and the intent must agree with what was
+/// said ([`cross_check`]).
+///
+/// # Errors
+///
+/// Gemini and strict-intent errors, [`Error::AmountMismatch`] and
+/// [`Error::CommandIncomplete`] from the cross-check.
+pub(crate) async fn understand_checked(
+    client: &uropay_intent::Client,
+    audio: &[u8],
+    mime: &str,
+    names: &[String],
+) -> Result<uropay_intent::Intent> {
+    let (transcript, intent) = tokio::join!(
+        client.transcribe_with_contacts(audio, mime, names),
+        client.understand_with_contacts(audio, mime, names)
+    );
+    cross_check(intent, transcript.as_ref().ok())
 }
 
 /// Reports the length of one command without Gemini and without a plan.
@@ -480,6 +499,35 @@ pub struct Recognition {
     pub json: Option<String>,
 }
 
+/// Refuses an intent whose amount disagrees with the digits in the transcript of the same
+/// audio: the two readings disagree on how much money moves, so nothing goes further.
+/// A transfer or a swap without a transcript is refused too ([`Error::AmountUnverified`]):
+/// an unchecked amount is not good enough to move money. A balance request needs no check.
+fn cross_check(
+    intent: Result<uropay_intent::Intent>,
+    transcript: Option<&uropay_intent::Transcript>,
+) -> Result<uropay_intent::Intent> {
+    let intent = intent?;
+    if transcript.is_none() && intent.amount().is_some() {
+        return Err(Error::AmountUnverified);
+    }
+    if let (Some(transcript), uropay_intent::Intent::Swap(_)) = (transcript, &intent) {
+        if uropay_intent::buy_without_payment(transcript.as_str()) {
+            return Err(Error::CommandIncomplete { missing: "amount" });
+        }
+    }
+    match (transcript, intent.amount()) {
+        (Some(transcript), Some(amount))
+            if !uropay_intent::amount_agrees_with_transcript(&intent, transcript.as_str()) =>
+        {
+            Err(Error::AmountMismatch {
+                understood: amount.to_string(),
+            })
+        }
+        _ => Ok(intent),
+    }
+}
+
 /// The Gemini model to use: an explicit `--model` wins; the CLI default gives way to
 /// `gemini_model` from the settings.
 #[must_use]
@@ -531,6 +579,7 @@ pub async fn recognize(
         Ok(understood) => (understood.intent, Some(understood.json)),
         Err(error) => (Err(error), None),
     };
+    let intent = cross_check(intent, transcript.as_ref().ok());
     Ok(Recognition {
         transcript,
         intent,
@@ -574,6 +623,61 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
     use super::{levels_of, Levels};
+
+    #[test]
+    fn the_cross_check_refuses_what_was_not_said_and_keeps_what_was() {
+        use super::cross_check;
+        use uropay_core::Error;
+        use uropay_intent::{Intent, Transcript};
+
+        let swap = |amount: &str, from: &str, to: &str| {
+            Intent::from_model_json(&format!(
+                r#"{{"action":"swap","token_in":"{from}","token_out":"{to}","amount_in":"{amount}"}}"#
+            ))
+            .expect("valid")
+        };
+        let said = |text: &str| Transcript::from_untrusted(text);
+
+        // "0.1" said, "1" understood: refused.
+        assert!(matches!(
+            cross_check(
+                Ok(swap("1", "USDC", "ETH")),
+                Some(&said("Свапни 0.1 доллара на эфир."))
+            ),
+            Err(Error::AmountMismatch { .. })
+        ));
+        // Buying with nothing said about the payment: incomplete, not a sale.
+        assert!(matches!(
+            cross_check(
+                Ok(swap("0.01", "ETH", "USDC")),
+                Some(&said("Купи 0.01 эфира"))
+            ),
+            Err(Error::CommandIncomplete { missing: "amount" })
+        ));
+        // No number at all in the speech: refused.
+        assert!(matches!(
+            cross_check(
+                Ok(swap("1", "ETH", "USDC")),
+                Some(&said("Обменяй эфир на доллары"))
+            ),
+            Err(Error::AmountMismatch { .. })
+        ));
+        // Agreement, and no transcript at all: the intent stands.
+        let ok = swap("0.1", "USDC", "ETH");
+        assert_eq!(
+            cross_check(Ok(ok.clone()), Some(&said("Свапни 0.1 доллара на эфир"))).expect("ok"),
+            ok
+        );
+        // Without a transcript a money-moving intent is not trusted; a balance request is.
+        assert!(matches!(
+            cross_check(Ok(ok), None),
+            Err(Error::AmountUnverified)
+        ));
+        assert_eq!(
+            cross_check(Ok(Intent::Balance), None).expect("balance"),
+            Intent::Balance
+        );
+    }
 
     #[test]
     fn levels_are_integer_percent_of_full_scale() {

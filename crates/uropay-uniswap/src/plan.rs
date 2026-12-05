@@ -10,7 +10,8 @@
 //! sends a multicall even for one inner call.
 //!
 //! ETH handling (3.8): native input becomes `msg.value` and the router wraps it into WETH
-//! itself. Native output is unwrapped by a second inner call, `unwrapWETH9`, in the same
+//! itself. Native output is paid by the pool to the router (`ROUTER_SELF`) and unwrapped to
+//! the user by a second inner call, `unwrapWETH9`, in the same
 //! multicall. Because the value is exactly the input amount, `refundETH` is not attached:
 //! there is nothing to refund, and an unused call would only cost gas.
 
@@ -113,6 +114,14 @@ pub struct SwapPlan {
     limits: uropay_core::Limits,
 }
 
+/// SwapRouter02's `ADDRESS_THIS` (`address(2)`): "pay the router itself". For ETH output
+/// the pool must pay WETH9 to the router, so that `unwrapWETH9` in the same multicall has
+/// something to unwrap and sends ETH to the user. Paying the user directly leaves the
+/// router empty and the multicall reverts with "Insufficient WETH9" (seen on Sepolia,
+/// 2026-12-05, nonce 16).
+pub const ROUTER_SELF: Address =
+    Address::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+
 /// Calldata for the swap itself: a deadline-bound multicall around `exactInputSingle`.
 #[must_use]
 pub fn swap_calldata(
@@ -124,11 +133,17 @@ pub fn swap_calldata(
     amount_out_min: U256,
     deadline_unix: u64,
 ) -> Vec<u8> {
+    // ETH out: WETH9 goes to the router first, then `unwrapWETH9` pays the user in ETH.
+    let pool_pays = if token_out == Token::Eth {
+        ROUTER_SELF
+    } else {
+        recipient
+    };
     let inner = abi::exact_input_single(
         wrapped_address(token_in),
         wrapped_address(token_out),
         fee_tier,
-        recipient,
+        pool_pays,
         amount_in,
         amount_out_min,
         U256::ZERO,
@@ -642,6 +657,19 @@ mod tests {
             &abi::word_u256(U256::from(2u8)),
             "swap plus unwrapWETH9"
         );
+        // The pool pays the router, and the router pays the user.
+        let swap_at = calldata
+            .windows(4)
+            .position(|window| window == abi::exact_input_single_selector())
+            .expect("exactInputSingle inside");
+        let pool_pays = &calldata[swap_at + 4 + 3 * 32..swap_at + 4 + 4 * 32];
+        assert_eq!(pool_pays, &abi::word_address(super::ROUTER_SELF));
+        let unwrap_at = calldata
+            .windows(4)
+            .position(|window| window == abi::selector("unwrapWETH9(uint256,address)"))
+            .expect("unwrapWETH9 inside");
+        let user = &calldata[unwrap_at + 4 + 32..unwrap_at + 4 + 64];
+        assert_eq!(user, &abi::word_address(recipient()));
 
         let calldata = swap_calldata(
             Token::Eth,
@@ -656,6 +684,15 @@ mod tests {
             &calldata[68..100],
             &abi::word_u256(U256::from(1u8)),
             "no unwrap when the output is already USDC"
+        );
+        let swap_at = calldata
+            .windows(4)
+            .position(|window| window == abi::exact_input_single_selector())
+            .expect("exactInputSingle inside");
+        assert_eq!(
+            &calldata[swap_at + 4 + 3 * 32..swap_at + 4 + 4 * 32],
+            &abi::word_address(recipient()),
+            "a token output goes straight to the user"
         );
     }
 
