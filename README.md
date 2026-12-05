@@ -16,6 +16,7 @@ Supported: ETH/USDC transfers and Uniswap v3 swaps.
 - [Features](#features)
 - [What it looks like](#what-it-looks-like)
 - [Architecture](#architecture)
+- [Uniswap integration](#uniswap-integration)
 - [Security](#security)
 - [Install and run](#install-and-run)
 - [CLI commands](#cli-commands)
@@ -174,6 +175,33 @@ this against the manifests.
 | `reading.rs` | Command text on the Mac: Apple Speech starts right after the recording, the reading confirmed by Vosk is chosen, names and an “ether” Apple lost are restored |
 | `ask.rs` | One Gemini request with the text, the second reading and the recording; a text-only fallback; model choice |
 | `checks.rs` | Local checks of the answer: an amount tied to the other token; a purchase with no payment named |
+
+## Uniswap integration
+
+Swaps go through Uniswap v3 on Sepolia. We call the contracts directly, without an SDK;
+the Rust code encodes the ABI by hand.
+
+| Contract (Sepolia) | Address | Used in |
+|---|---|---|
+| SwapRouter02 | [`0x3bFA…e48E`](https://sepolia.etherscan.io/address/0x3bFA4769FB09eefC5a80d6E87c3B9C650f7Ae48E) | [contracts.rs:31](crates/uropay-chain/src/contracts.rs#L31) |
+| QuoterV2 | [`0xEd1f…2FB3`](https://sepolia.etherscan.io/address/0xEd1f6473345F45b75F8179591dd5bA1888CF2FB3) | [contracts.rs:36](crates/uropay-chain/src/contracts.rs#L36) |
+| UniswapV3Factory | [`0x0227…aC1c`](https://sepolia.etherscan.io/address/0x0227628f3F023bb0B980b67D528571c95c6DaC1c) | [contracts.rs:45](crates/uropay-chain/src/contracts.rs#L45) |
+| WETH9 | [`0xfFf9…6B14`](https://sepolia.etherscan.io/address/0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14) | [contracts.rs:26](crates/uropay-chain/src/contracts.rs#L26) |
+
+| Step | Code |
+|---|---|
+| Pool lookup per fee tier (`getPool`) | [quote.rs:207](crates/uropay-uniswap/src/quote.rs#L207) |
+| Quote (`quoteExactInputSingle`) | [quote.rs:150](crates/uropay-uniswap/src/quote.rs#L150) |
+| Best of the 4 fee tiers (100 / 500 / 3000 / 10000), quoted in parallel | [route.rs:72](crates/uropay-uniswap/src/route.rs#L72) |
+| `amountOutMinimum` from slippage, rounded down | [quote.rs:243](crates/uropay-uniswap/src/quote.rs#L243) |
+| Calldata: `exactInputSingle`, `multicall(deadline)`, `unwrapWETH9`, `approve` | [abi.rs:79-156](crates/uropay-uniswap/src/abi.rs#L79-L156) |
+| Swap plan: exact input, 5-minute deadline, `ADDRESS_THIS` for ETH out | [plan.rs:122-216](crates/uropay-uniswap/src/plan.rs#L122-L216) |
+| Simulation (`eth_call`, `eth_estimateGas`), approve only when the allowance is short | [simulate.rs:48](crates/uropay-uniswap/src/simulate.rs#L48) |
+| Full swap flow: quote → plan → limits → card → Touch ID → approve → swap → receipt | [flow.rs:614](apps/uropay/src/flow.rs#L614) |
+| Re-quote before signing: stop if the pool now pays below the floor | [flow.rs:897](apps/uropay/src/flow.rs#L897) |
+
+The swap transactions are listed under [Real transactions](#real-transactions-sepolia).
+Developer feedback for Uniswap is in [FEEDBACK.md](FEEDBACK.md).
 
 ## Security
 
@@ -377,6 +405,7 @@ Project documents are in Russian.
 | [docs/DEMO.md](docs/DEMO.md) | Demo script and negative checks |
 | [docs/prompts/](docs/prompts/README.md) | The developer’s tasks behind the changes |
 | [AI_USAGE.md](AI_USAGE.md) | Which parts were written with Claude Code and how they were checked |
+| [FEEDBACK.md](FEEDBACK.md) | Developer feedback for Uniswap |
 
 ## License
 

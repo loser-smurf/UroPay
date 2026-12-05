@@ -16,6 +16,7 @@ ETH/USDC и обмены через Uniswap v3.
 - [Что умеет](#что-умеет)
 - [Как это выглядит](#как-это-выглядит)
 - [Архитектура](#архитектура)
+- [Интеграция с Uniswap](#интеграция-с-uniswap)
 - [Безопасность](#безопасность)
 - [Установка и запуск](#установка-и-запуск)
 - [Команды CLI](#команды-cli)
@@ -174,6 +175,33 @@ flowchart TD
 | `reading.rs` | Текст команды на Mac: Apple Speech стартует сразу после записи, вариант, подтверждённый Vosk, восстановление имён и «эфира», потерянного Apple |
 | `ask.rs` | Один запрос к Gemini с текстом, вторым прочтением и записью; запасной запрос только с текстом; выбор модели |
 | `checks.rs` | Локальные проверки ответа: сумма, привязанная к другому токену; покупка без оплаты |
+
+## Интеграция с Uniswap
+
+Обмены идут через Uniswap v3 в Sepolia. Контракты вызываются напрямую, без SDK: ABI
+кодируется вручную на Rust.
+
+| Контракт (Sepolia) | Адрес | Где в коде |
+|---|---|---|
+| SwapRouter02 | [`0x3bFA…e48E`](https://sepolia.etherscan.io/address/0x3bFA4769FB09eefC5a80d6E87c3B9C650f7Ae48E) | [contracts.rs:31](crates/uropay-chain/src/contracts.rs#L31) |
+| QuoterV2 | [`0xEd1f…2FB3`](https://sepolia.etherscan.io/address/0xEd1f6473345F45b75F8179591dd5bA1888CF2FB3) | [contracts.rs:36](crates/uropay-chain/src/contracts.rs#L36) |
+| UniswapV3Factory | [`0x0227…aC1c`](https://sepolia.etherscan.io/address/0x0227628f3F023bb0B980b67D528571c95c6DaC1c) | [contracts.rs:45](crates/uropay-chain/src/contracts.rs#L45) |
+| WETH9 | [`0xfFf9…6B14`](https://sepolia.etherscan.io/address/0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14) | [contracts.rs:26](crates/uropay-chain/src/contracts.rs#L26) |
+
+| Шаг | Код |
+|---|---|
+| Поиск пула по уровню комиссии (`getPool`) | [quote.rs:207](crates/uropay-uniswap/src/quote.rs#L207) |
+| Котировка (`quoteExactInputSingle`) | [quote.rs:150](crates/uropay-uniswap/src/quote.rs#L150) |
+| Лучший из 4 уровней комиссии (100 / 500 / 3000 / 10000), параллельно | [route.rs:72](crates/uropay-uniswap/src/route.rs#L72) |
+| `amountOutMinimum` по проскальзыванию, с округлением вниз | [quote.rs:243](crates/uropay-uniswap/src/quote.rs#L243) |
+| Calldata: `exactInputSingle`, `multicall(deadline)`, `unwrapWETH9`, `approve` | [abi.rs:79-156](crates/uropay-uniswap/src/abi.rs#L79-L156) |
+| План обмена: exact input, срок 5 минут, `ADDRESS_THIS` при выводе в ETH | [plan.rs:122-216](crates/uropay-uniswap/src/plan.rs#L122-L216) |
+| Симуляция (`eth_call`, `eth_estimateGas`), approve только при нехватке разрешения | [simulate.rs:48](crates/uropay-uniswap/src/simulate.rs#L48) |
+| Весь обмен: котировка → план → лимиты → карточка → Touch ID → approve → swap → receipt | [flow.rs:614](apps/uropay/src/flow.rs#L614) |
+| Повторная котировка перед подписью: стоп, если пул теперь платит меньше минимума | [flow.rs:897](apps/uropay/src/flow.rs#L897) |
+
+Транзакции обменов — в разделе [Реальные транзакции](#реальные-транзакции-sepolia).
+Отзыв для Uniswap — [FEEDBACK.md](FEEDBACK.md), на английском.
 
 ## Безопасность
 
@@ -369,6 +397,7 @@ Gemini). Сообщения не повторяют ввод и не содер�
 | [docs/DEMO.md](docs/DEMO.md) | Сценарий демо и негативные проверки |
 | [docs/prompts/](docs/prompts/README.md) | Задания разработчика, из которых выросли изменения |
 | [AI_USAGE.md](AI_USAGE.md) | Какие части написаны с Claude Code и как это проверялось |
+| [FEEDBACK.md](FEEDBACK.md) | Отзыв разработчика для Uniswap (на английском) |
 
 ## Лицензия
 
