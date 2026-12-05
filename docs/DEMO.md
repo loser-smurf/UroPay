@@ -8,7 +8,7 @@ receipt и хеш. Работают перевод и свап; негативн
 | Что | Как | Где живёт |
 |---|---|---|
 | RPC Sepolia | `cargo run -q -- settings --rpc-url https://ethereum-sepolia-rpc.publicnode.com` | `config.json`, `0600` |
-| Кошелёк | импорт через `uropay_signer::wallet::import` (Touch ID обязателен) | ключ — только Keychain |
+| Кошелёк | импорт через `uropay_signer::wallet::import` (без Touch ID; Touch ID — при подписи) | ключ — только Keychain |
 | Gemini-ключ | item `com.uropay.gemini` / `api-key` в Keychain | не в argv/env/файлах/логах |
 | Контакт | `cargo run -q -- contacts --add Мария --address 0x…` | `contacts.json`, `0600` |
 | Средства | тестовые ETH + USDC на Sepolia | — |
