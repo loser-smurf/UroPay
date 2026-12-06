@@ -25,6 +25,8 @@ Supported: ETH/USDC transfers and Uniswap v3 swaps.
 - [Tests and measurements](#tests-and-measurements)
 - [Limitations](#limitations)
 - [Documentation](#documentation)
+- [Built during the hackathon / Third-party](#built-during-the-hackathon--third-party)
+- [AI usage](#ai-usage)
 
 ## Features
 
@@ -406,6 +408,109 @@ Project documents are in Russian.
 | [docs/prompts/](docs/prompts/README.md) | The developer’s tasks behind the changes |
 | [AI_USAGE.md](AI_USAGE.md) | Which parts were written with Claude Code and how they were checked |
 | [FEEDBACK.md](FEEDBACK.md) | Developer feedback for Uniswap |
+
+## Built during the hackathon / Third-party
+
+### Built during the hackathon
+
+UroPay was designed and developed from scratch during the hackathon by a solo developer, with AI-assisted implementation (commits from 2026-12-03 to 2026-12-05; see the [commit history](https://github.com/loser-smurf/UroPay/commits/main)).
+
+All project-specific code, tests, scripts and documentation were created during the event, including:
+
+- The Rust workspace in `crates/` and `apps/`.
+- Custom ABI encoding for Uniswap v3.
+- EIP-1559 transaction signing with a custom RLP implementation.
+- Transaction policies, spending limits and confirmation mechanisms.
+- The voice-processing pipeline and the `URP1` IPC protocol.
+- The Swift speech recognition helper in `apps/uropay-speech`.
+- The macOS menu bar application, interaction panel and settings window.
+- Build scripts, tests and technical documentation.
+
+### Developer contribution
+
+As the sole developer of UroPay, I defined the product concept, designed its architecture, established its security model and managed the implementation throughout the hackathon.
+
+My personal contribution included:
+
+- **Product design:** defining the concept of a native macOS voice-controlled crypto wallet, its functionality, user experience and MVP scope.
+- **System architecture:** defining the responsibilities of individual components, process isolation, communication between services and the transaction lifecycle.
+- **Security architecture:** establishing the trust boundaries between speech recognition, AI intent interpretation, transaction planning and signing. Defining Keychain-based key storage, Touch ID confirmation, spending limits and network restrictions.
+- **Technical decisions:** selecting Rust and Swift, choosing dependencies, defining integration requirements and evaluating architectural alternatives.
+- **Development planning:** creating the development roadmap, breaking the implementation into stages and preparing detailed technical requirements for each stage.
+- **Implementation supervision:** reviewing generated changes, evaluating implementation results and approving each development stage before proceeding.
+- **Integration decisions:** defining how Gemini, Uniswap v3, Ethereum RPC and native macOS services interact with the application.
+- **Manual testing and validation:** performing live voice tests, importing the wallet, configuring macOS permissions, signing the application and personally confirming real Sepolia transactions with Touch ID.
+
+The development requirements, architectural decisions and implementation process are documented in:
+
+- [AGENTS.md](AGENTS.md) — technical requirements and security rules.
+- [ROADMAP.md](ROADMAP.md) — development plan and milestones.
+- [docs/prompts/](docs/prompts/README.md) — implementation tasks and instructions.
+- [docs/decisions/](docs/decisions/README.md) — architectural decisions and their reasoning.
+- [AI_USAGE.md](AI_USAGE.md) — AI-assisted development records.
+- [Git history](https://github.com/loser-smurf/UroPay/commits/main) — chronological development history.
+
+### Third-party components
+
+The following third-party libraries, frameworks and services were used without modifying their original source code.
+
+| Component | Purpose |
+|---|---|
+| [alloy-primitives](https://crates.io/crates/alloy-primitives), [alloy-signer-local](https://crates.io/crates/alloy-signer-local) | Ethereum types, Keccak hashing and BIP-39/BIP-32 key derivation |
+| [k256](https://crates.io/crates/k256), [zeroize](https://crates.io/crates/zeroize) | secp256k1 signatures and sensitive memory cleanup |
+| [security-framework](https://crates.io/crates/security-framework) | macOS Keychain integration with user presence authentication |
+| [reqwest](https://crates.io/crates/reqwest), [tokio](https://crates.io/crates/tokio) | HTTP communication, JSON-RPC, Gemini API and asynchronous execution |
+| [cpal](https://crates.io/crates/cpal), [vosk](https://crates.io/crates/vosk), [Vosk models](https://alphacephei.com/vosk/models) | Microphone capture, offline speech recognition and wake-word detection |
+| Apple Speech framework | On-device speech recognition in the Swift helper |
+| [eframe/egui](https://crates.io/crates/eframe), [winit](https://crates.io/crates/winit), [tray-icon](https://crates.io/crates/tray-icon), [objc2](https://crates.io/crates/objc2), [objc2-app-kit](https://crates.io/crates/objc2-app-kit) | Native application interface, settings window, interaction panel and menu bar integration |
+| [serde](https://crates.io/crates/serde), [serde_json](https://crates.io/crates/serde_json), [clap](https://crates.io/crates/clap), [thiserror](https://crates.io/crates/thiserror), [tracing](https://crates.io/crates/tracing), [fs2](https://crates.io/crates/fs2), [ctrlc](https://crates.io/crates/ctrlc), [tempfile](https://crates.io/crates/tempfile) | Serialization, configuration, CLI, error handling, logging, file locking and testing |
+| Uniswap v3, USDC, WETH9 and ENS registry | Existing smart contracts on Sepolia; not deployed by the developer |
+| Google Gemini API, PublicNode Sepolia RPC | External runtime services |
+
+Exact dependency versions are available in [Cargo.lock](Cargo.lock).
+
+## AI usage
+
+### Development tools
+
+[Claude Code](https://claude.com/claude-code), using the Claude Opus 5.5 model (`claude-opus-5-5`), was used as an AI coding assistant under my direction throughout the hackathon.
+
+Claude Code generated most of the Rust and Swift implementation, tests, scripts and technical documentation based on the requirements, development tasks and architectural constraints I provided.
+
+No other AI coding tools were used. Google Gemini is a runtime component of UroPay, responsible for interpreting voice commands, rather than a development tool.
+
+### Development workflow
+
+The project followed a developer-directed, AI-assisted workflow:
+
+1. I defined the requirements and architectural constraints for each development stage.
+2. I prepared implementation tasks and technical instructions for Claude Code.
+3. Claude Code generated implementation changes within those requirements.
+4. I reviewed the results against the intended functionality, security model and project scope.
+5. I directed corrections and approved the stage before proceeding with further development.
+6. I performed manual testing and validation of functionality requiring interaction with macOS, the wallet and the Sepolia network.
+
+Architectural decisions and changes to project scope remained under my control.
+
+AI-assisted development activities are documented in [AI_USAGE.md](AI_USAGE.md), including dates, affected files and verification activities. Implementation instructions are available in [docs/prompts/](docs/prompts/README.md).
+
+### Security boundaries
+
+Private keys, seed phrases and Gemini API credentials were not provided to the AI coding assistant.
+
+The application's architecture separates AI-based intent interpretation from transaction authorization and signing.
+
+Gemini interprets user requests into structured intents. Transaction planning, policy enforcement, spending limits and signing are handled by dedicated application components.
+
+Real transactions performed during development were personally authorized by me using Touch ID.
+
+The AI coding assistant was not authorized to independently sign or broadcast transactions.
+
+### Responsibility
+
+AI was used to accelerate implementation, testing and documentation. I remained responsible for the product direction, architectural decisions, security requirements, development priorities, implementation approval and manual validation.
+
+UroPay is a developer-directed, AI-assisted project built by a solo participant during the hackathon.
 
 ## License
 
